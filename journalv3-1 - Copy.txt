@@ -1,0 +1,1697 @@
+"""
+╔══════════════════════════════════════════════════════════════╗
+║        ANDY'S TRADING JOURNAL — v3.0 Professional           ║
+║           Purple Edition  |  Built with Python + tkinter     ║
+╚══════════════════════════════════════════════════════════════╝
+
+REQUIRED INSTALLS:
+    pip install pillow
+    pip install google-auth google-auth-oauthlib google-auth-httplib2 google-api-python-client
+
+Python 3.8+ required.
+
+NEW IN v3.0:
+  - Daily Dashboard tab  (separate from All-Time Dashboard)
+      • Auto-checked accountability checklist (system checks, not user)
+      • Submit buttons on each section unlock the relevant checklist item
+      • Visual progress ring showing daily completion %
+  - Pre-Trade Checklist tab (manually checked by user before each trade)
+      • Entry pattern confirmation
+      • PD Array analysis (HTF/LTF levels)
+      • Trade type classification (Purge & Revert, Continuation, etc.)
+      • Risk / reward, liquidity, session, and confluence checks
+  - All v2.0 features preserved
+"""
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, colorchooser
+import json, os, re, math, shutil, datetime, hashlib, calendar
+from pathlib import Path
+
+try:
+    from PIL import Image, ImageTk
+    PIL_AVAILABLE = True
+except ImportError:
+    PIL_AVAILABLE = False
+
+try:
+    from google.oauth2.credentials import Credentials
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    from google.auth.transport.requests import Request
+    from googleapiclient.discovery import build
+    import pickle
+    GOOGLE_AVAILABLE = True
+except ImportError:
+    GOOGLE_AVAILABLE = False
+
+# ── Constants ──────────────────────────────────────────────────
+APP_NAME      = "Andy's Trading Journal"
+DATA_DIR      = Path.home() / "TradingJournal"
+ENTRIES_DIR   = DATA_DIR / "entries"
+IMAGES_DIR    = DATA_DIR / "images"
+PROTOCOL_FILE = DATA_DIR / "protocol.json"
+PRETRADE_FILE = DATA_DIR / "pretrade_template.json"
+SCOPES        = ["https://www.googleapis.com/auth/documents.readonly"]
+CREDENTIALS   = {"Andy Covert": hashlib.sha256("trad3rl!fe".encode()).hexdigest()}
+
+# ── Purple Palette ─────────────────────────────────────────────
+BG_DARK    = "#080612"
+BG_PANEL   = "#0F0D1C"
+BG_CARD    = "#181530"
+BG_INPUT   = "#0C0A18"
+BG_DEEP    = "#060410"
+ACCENT_PRI = "#A855F7"
+ACCENT_SEC = "#7C3AED"
+ACCENT_LIT = "#C084FC"
+ACCENT_GLO = "#E879F9"
+ACCENT_TEA = "#22D3EE"
+ACCENT_RED = "#F43F5E"
+ACCENT_GRN = "#10B981"
+ACCENT_GLD = "#F59E0B"
+ACCENT_ORG = "#F97316"
+TEXT_PRI   = "#F1F0FF"
+TEXT_SEC   = "#A89BC4"
+TEXT_DIM   = "#4E4468"
+BORDER     = "#251F40"
+HOVER      = "#1E1A35"
+CHK_ON     = "#10B981"   # auto-checked green
+CHK_OFF    = "#2A2347"   # unchecked grey
+CHK_LOCK   = "#1A1730"   # locked (not yet earnable)
+
+FONT_HEAD  = ("Georgia", 15, "bold")
+FONT_SUB   = ("Georgia", 11, "bold")
+FONT_BODY  = ("Consolas", 11)
+FONT_SMALL = ("Consolas", 9)
+FONT_BTN   = ("Georgia", 9, "bold")
+FONT_TINY  = ("Consolas", 8)
+FONT_CLOCK = ("Courier New", 12, "bold")
+FONT_BIG   = ("Georgia", 22, "bold")
+
+# ── Daily accountability checklist items & which section unlocks them ──
+DAILY_CHECKLIST = [
+    ("market_bias_set",   "Market Bias Set",              "Set your market bias in the toolbar"),
+    ("notes_submitted",   "Journal Notes Written",        "Submit your journal notes"),
+    ("trades_submitted",  "Trade Log Completed",          "Submit today's trade log"),
+    ("summary_submitted", "Daily Summary Completed",      "Submit your daily summary"),
+    ("emotions_submitted","Emotions Section Completed",   "Submit your emotions section"),
+    ("screenshots_added", "Charts / Screenshots Added",   "Add at least one screenshot"),
+    ("lessons_written",   "Lessons Learned Written",      "Must contain 20+ characters"),
+    ("mistakes_written",  "Mistakes / Rules Reviewed",    "Must contain 20+ characters"),
+    ("improve_written",   "Tomorrow's Improvement Plan",  "Must contain 20+ characters"),
+    ("pretrade_done",     "Pre-Trade Checklist Filed",     "Submit a pre-trade analysis"),
+]
+
+
+# ╔══════════════════════════════════════════╗
+# ║            UTILITY FUNCTIONS             ║
+# ╚══════════════════════════════════════════╝
+
+def ensure_dirs():
+    for d in [DATA_DIR, ENTRIES_DIR, IMAGES_DIR]:
+        d.mkdir(exist_ok=True)
+
+def hash_pw(pw): return hashlib.sha256(pw.encode()).hexdigest()
+def today_str(): return datetime.date.today().strftime("%Y-%m-%d")
+def now_str():   return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def ny_time():
+    utc = datetime.datetime.utcnow()
+    yr  = utc.year
+    ds  = datetime.datetime(yr,3,8)  + datetime.timedelta(days=(6-datetime.datetime(yr,3,8).weekday())%7)
+    de  = datetime.datetime(yr,11,1) + datetime.timedelta(days=(6-datetime.datetime(yr,11,1).weekday())%7)
+    off = -4 if ds <= utc < de else -5
+    ny  = utc + datetime.timedelta(hours=off)
+    return ny.strftime("%I:%M:%S %p"), "EDT" if off==-4 else "EST"
+
+def entry_path(d): return ENTRIES_DIR / f"{d}.json"
+
+def load_entry(date_str):
+    p = entry_path(date_str)
+    if p.exists():
+        with open(p,"r",encoding="utf-8") as f:
+            data = json.load(f)
+        # ensure all keys exist
+        data.setdefault("checklist", {k: False for k,_,_ in DAILY_CHECKLIST})
+        data.setdefault("pretrades", [])
+        return data
+    return {
+        "date": date_str, "title": "", "market_bias": "Neutral",
+        "trades": [], "notes": "", "images": [],
+        "created": now_str(), "modified": now_str(),
+        "summary": {}, "emotions": {},
+        "checklist": {k: False for k,_,_ in DAILY_CHECKLIST},
+        "pretrades": [],
+    }
+
+def save_entry(data):
+    data["modified"] = now_str()
+    with open(entry_path(data["date"]),"w",encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+def list_entries():
+    return [f.stem for f in sorted(ENTRIES_DIR.glob("*.json"), reverse=True)]
+
+def load_all_entries():
+    out = []
+    for f in sorted(ENTRIES_DIR.glob("*.json")):
+        try:
+            with open(f,"r",encoding="utf-8") as fp: out.append(json.load(fp))
+        except: pass
+    return out
+
+def load_protocol():
+    if PROTOCOL_FILE.exists():
+        with open(PROTOCOL_FILE,"r",encoding="utf-8") as f: return json.load(f)
+    return {"rules":"","modified":""}
+
+def save_protocol(data):
+    data["modified"] = now_str()
+    with open(PROTOCOL_FILE,"w",encoding="utf-8") as f: json.dump(data,f,indent=2)
+
+def checklist_completion(entry):
+    cl = entry.get("checklist",{})
+    done = sum(1 for v in cl.values() if v)
+    return done, len(DAILY_CHECKLIST)
+
+
+# ╔══════════════════════════════════════════╗
+# ║             STYLED WIDGETS               ║
+# ╚══════════════════════════════════════════╝
+
+class SBtn(tk.Button):
+    STYLES = {
+        "pri":     (ACCENT_PRI, BG_DEEP,  ACCENT_SEC),
+        "vio":     (ACCENT_SEC, TEXT_PRI, "#5B21B6"),
+        "grn":     (ACCENT_GRN, BG_DEEP,  "#059669"),
+        "red":     (ACCENT_RED, "#FFF",   "#BE123C"),
+        "ghost":   (BG_CARD,   TEXT_PRI,  HOVER),
+        "teal":    (ACCENT_TEA, BG_DEEP,  "#0891B2"),
+        "gold":    (ACCENT_GLD, BG_DEEP,  "#D97706"),
+        "orange":  (ACCENT_ORG, BG_DEEP,  "#EA580C"),
+        "glow":    (ACCENT_GLO, BG_DEEP,  "#C026D3"),
+    }
+    def __init__(self, parent, text, cmd=None, s="pri", **kw):
+        bg, fg, hv = self.STYLES.get(s, self.STYLES["pri"])
+        super().__init__(parent, text=text, command=cmd, bg=bg, fg=fg,
+                         font=FONT_BTN, relief="flat", bd=0,
+                         padx=14, pady=7, cursor="hand2",
+                         activebackground=hv, activeforeground=fg, **kw)
+        self._bg, self._hv = bg, hv
+        self.bind("<Enter>", lambda e: self.config(bg=self._hv))
+        self.bind("<Leave>", lambda e: self.config(bg=self._bg))
+
+
+def scrollable(parent, bg=None):
+    bg = bg or BG_PANEL
+    cv = tk.Canvas(parent, bg=bg, highlightthickness=0)
+    sb = ttk.Scrollbar(parent, orient="vertical", command=cv.yview)
+    inner = tk.Frame(cv, bg=bg)
+    inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+    cv.create_window((0,0), window=inner, anchor="nw")
+    cv.configure(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y")
+    cv.pack(side="left", fill="both", expand=True)
+    cv.bind_all("<MouseWheel>", lambda e: cv.yview_scroll(int(-1*(e.delta/120)),"units"))
+    return inner
+
+
+def section_card(parent, title, color=ACCENT_PRI, pady=6):
+    """A titled card frame for a section."""
+    outer = tk.Frame(parent, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER)
+    outer.pack(fill="x", padx=20, pady=pady)
+    tk.Frame(outer, bg=color, height=3).pack(fill="x")
+    tk.Label(outer, text=title, font=FONT_SUB, bg=BG_CARD, fg=color).pack(anchor="w", padx=14, pady=(8,4))
+    body = tk.Frame(outer, bg=BG_CARD)
+    body.pack(fill="x", padx=14, pady=(0,10))
+    return body
+
+
+# ╔══════════════════════════════════════════╗
+# ║           EQUITY CURVE CANVAS           ║
+# ╚══════════════════════════════════════════╝
+
+class EquityCurve(tk.Canvas):
+    def __init__(self, parent, data, **kw):
+        kw.setdefault("bg", BG_CARD); kw.setdefault("highlightthickness", 0)
+        super().__init__(parent, **kw)
+        self.data = data
+        self.bind("<Configure>", lambda e: self._draw())
+        self.after(120, self._draw)
+
+    def refresh(self, data): self.data=data; self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 20 or h < 20: return
+        pl, pr, pt, pb = 68, 20, 24, 36
+        cum = [0.0]
+        for t in self.data:
+            try: cum.append(cum[-1] + float(t.get("pnl",0) or 0))
+            except: pass
+        if len(cum) < 2:
+            self.create_text(w//2, h//2, text="No trades yet — start logging!",
+                             fill=TEXT_DIM, font=FONT_SMALL)
+            return
+        mn, mx = min(cum), max(cum)
+        rng = mx-mn if mx!=mn else 1
+        def xy(i,v):
+            return pl+(w-pl-pr)*i/(len(cum)-1), pt+(h-pt-pb)*(1-(v-mn)/rng)
+        # Grid lines
+        for i in range(5):
+            y = pt+(h-pt-pb)*i/4
+            self.create_line(pl, y, w-pr, y, fill=BORDER, dash=(3,5))
+        # Zero line
+        if mn <= 0 <= mx:
+            _, zy = xy(0, 0)
+            self.create_line(pl, zy, w-pr, zy, fill=TEXT_DIM, width=1, dash=(6,3))
+        # Y labels
+        for i in range(5):
+            v = mn+rng*i/4
+            y = pt+(h-pt-pb)*(1-i/4)
+            self.create_text(pl-5, y, text=f"${v:+.0f}",
+                             fill=ACCENT_GRN if v>=0 else ACCENT_RED, font=FONT_TINY, anchor="e")
+        pts = [xy(i,v) for i,v in enumerate(cum)]
+        fc  = ACCENT_GRN if cum[-1]>=0 else ACCENT_RED
+        # Fill polygon
+        flat = []
+        for p in pts: flat.extend(p)
+        flat += [pts[-1][0], h-pb, pl, h-pb]
+        # Blend fill colour
+        def blend(hx, a):
+            ri,gi,bi = int(hx[1:3],16),int(hx[3:5],16),int(hx[5:7],16)
+            rb,gb,bb = int(BG_CARD[1:3],16),int(BG_CARD[3:5],16),int(BG_CARD[5:7],16)
+            return "#{:02x}{:02x}{:02x}".format(int(ri*a+rb*(1-a)),int(gi*a+gb*(1-a)),int(bi*a+bb*(1-a)))
+        try: self.create_polygon(flat, fill=blend(fc,0.13), outline="", smooth=True)
+        except: pass
+        lpts = []
+        for p in pts: lpts.extend(p)
+        self.create_line(lpts, fill=fc, width=2, smooth=True)
+        for x,y in pts:
+            v = cum[pts.index((x,y))]
+            c = ACCENT_GRN if v>=0 else ACCENT_RED
+            self.create_oval(x-3,y-3,x+3,y+3, fill=c, outline=BG_DEEP)
+        self.create_text(pl, 8, text="EQUITY CURVE", fill=ACCENT_LIT, font=("Georgia",8,"bold"), anchor="w")
+        self.create_text(w-pr, 8, text=f"Net P&L: ${cum[-1]:+.2f}", fill=fc, font=("Georgia",8,"bold"), anchor="e")
+
+
+# ╔══════════════════════════════════════════╗
+# ║          RICH TEXT EDITOR                ║
+# ╚══════════════════════════════════════════╝
+
+class RTE(tk.Frame):
+    def __init__(self, parent, height=8, **kw):
+        super().__init__(parent, bg=BG_PANEL, **kw)
+        self._h = height
+        self._toolbar()
+        self._editor()
+        self._tags()
+
+    def _toolbar(self):
+        bar = tk.Frame(self, bg=BG_CARD, pady=4)
+        bar.pack(fill="x")
+        def sep(): tk.Frame(bar,bg=BORDER,width=1,height=18).pack(side="left",padx=4,pady=4)
+        for lbl, fn, fnt in [("B",self._bold,("Georgia",9,"bold")),("I",self._ital,("Georgia",9,"italic")),
+                              ("U",self._undr,FONT_BTN),("S",self._strk,FONT_BTN)]:
+            tk.Button(bar,text=lbl,command=fn,bg=BG_CARD,fg=ACCENT_LIT,font=fnt,relief="flat",
+                      bd=0,padx=7,pady=2,cursor="hand2",activebackground=HOVER,width=2).pack(side="left",padx=1)
+        sep()
+        tk.Label(bar,text="Sz:",font=FONT_TINY,bg=BG_CARD,fg=TEXT_SEC).pack(side="left",padx=(2,1))
+        self.sv = tk.StringVar(value="11")
+        ttk.Combobox(bar,textvariable=self.sv,values=["8","9","10","11","12","14","16","18","20","24","28","32","48"],
+                     width=3,font=FONT_TINY).pack(side="left",padx=1)
+        self.sv.trace_add("write",lambda *a:self._sz())
+        sep()
+        tk.Label(bar,text="Font:",font=FONT_TINY,bg=BG_CARD,fg=TEXT_SEC).pack(side="left",padx=(2,1))
+        self.fv = tk.StringVar(value="Consolas")
+        ttk.Combobox(bar,textvariable=self.fv,values=["Consolas","Georgia","Courier New","Arial","Times New Roman"],
+                     width=11,font=FONT_TINY).pack(side="left",padx=1)
+        self.fv.trace_add("write",lambda *a:self._fn())
+        sep()
+        tk.Button(bar,text="A",command=self._fc,bg=BG_CARD,fg=ACCENT_PRI,font=("Georgia",9,"bold"),
+                  relief="flat",bd=0,padx=6,pady=2,cursor="hand2",activebackground=HOVER).pack(side="left",padx=1)
+        tk.Button(bar,text="▐H",command=self._hl,bg=BG_CARD,fg=ACCENT_GLO,font=FONT_BTN,
+                  relief="flat",bd=0,padx=6,pady=2,cursor="hand2",activebackground=HOVER).pack(side="left",padx=1)
+        sep()
+        for lbl,al in [("≡L","left"),("≡C","center"),("≡R","right")]:
+            tk.Button(bar,text=lbl,command=lambda a=al:self._al(a),bg=BG_CARD,fg=TEXT_SEC,font=FONT_BTN,
+                      relief="flat",bd=0,padx=5,pady=2,cursor="hand2",activebackground=HOVER).pack(side="left",padx=1)
+        sep()
+        tk.Button(bar,text="• List",command=self._bullet,bg=BG_CARD,fg=ACCENT_TEA,font=FONT_BTN,
+                  relief="flat",bd=0,padx=6,pady=2,cursor="hand2",activebackground=HOVER).pack(side="left",padx=1)
+        tk.Button(bar,text="─HR",command=self._hr,bg=BG_CARD,fg=TEXT_DIM,font=FONT_BTN,
+                  relief="flat",bd=0,padx=6,pady=2,cursor="hand2",activebackground=HOVER).pack(side="left",padx=1)
+        sep()
+        tk.Button(bar,text="✕Clr",command=self._clr,bg=BG_CARD,fg=ACCENT_RED,font=FONT_BTN,
+                  relief="flat",bd=0,padx=6,pady=2,cursor="hand2",activebackground=HOVER).pack(side="left",padx=1)
+
+    def _editor(self):
+        ef = tk.Frame(self,bg=BG_INPUT,highlightthickness=1,highlightbackground=BORDER,highlightcolor=ACCENT_PRI)
+        ef.pack(fill="both",expand=True)
+        self.text = tk.Text(ef,bg=BG_INPUT,fg=TEXT_PRI,font=FONT_BODY,insertbackground=ACCENT_PRI,
+                            relief="flat",bd=10,wrap="word",undo=True,selectbackground=ACCENT_SEC,
+                            selectforeground=TEXT_PRI,spacing1=3,spacing3=3,height=self._h)
+        sb = ttk.Scrollbar(ef,command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        sb.pack(side="right",fill="y"); self.text.pack(fill="both",expand=True)
+        ctx = tk.Menu(self.text,tearoff=0,bg=BG_CARD,fg=TEXT_PRI,activebackground=ACCENT_PRI,font=FONT_TINY)
+        for l,c in [("Cut","<<Cut>>"),("Copy","<<Copy>>"),("Paste","<<Paste>>")]:
+            ctx.add_command(label=l,command=lambda cc=c:self.text.event_generate(cc))
+        ctx.add_separator()
+        ctx.add_command(label="Bold",command=self._bold)
+        ctx.add_command(label="Italic",command=self._ital)
+        self.text.bind("<Button-3>",lambda e:ctx.tk_popup(e.x_root,e.y_root))
+        self.text.bind("<Control-b>",lambda e:(self._bold(),"break")[1])
+        self.text.bind("<Control-i>",lambda e:(self._ital(),"break")[1])
+        self.text.bind("<Control-u>",lambda e:(self._undr(),"break")[1])
+
+    def _tags(self):
+        self.text.tag_configure("bold",font=("Consolas",11,"bold"))
+        self.text.tag_configure("ital",font=("Consolas",11,"italic"))
+        self.text.tag_configure("undr",underline=True)
+        self.text.tag_configure("strk",overstrike=True)
+        for a in ("left","center","right"): self.text.tag_configure(a,justify=a)
+
+    def _tog(self,t):
+        try:
+            s,e=self.text.index("sel.first"),self.text.index("sel.last")
+            if t in self.text.tag_names(s): self.text.tag_remove(t,s,e)
+            else: self.text.tag_add(t,s,e)
+        except tk.TclError: pass
+
+    def _bold(self): self._tog("bold")
+    def _ital(self): self._tog("ital")
+    def _undr(self): self._tog("undr")
+    def _strk(self): self._tog("strk")
+
+    def _sz(self):
+        try:
+            sz=int(self.sv.get()); tag=f"sz{sz}"
+            self.text.tag_configure(tag,font=(self.fv.get(),sz))
+            s,e=self.text.index("sel.first"),self.text.index("sel.last"); self.text.tag_add(tag,s,e)
+        except: pass
+
+    def _fn(self):
+        try:
+            fn=self.fv.get(); sz=int(self.sv.get()); tag=f"fn{fn.replace(' ','')}"
+            self.text.tag_configure(tag,font=(fn,sz))
+            s,e=self.text.index("sel.first"),self.text.index("sel.last"); self.text.tag_add(tag,s,e)
+        except: pass
+
+    def _fc(self):
+        try:
+            c=colorchooser.askcolor(title="Text Color",color=ACCENT_PRI)[1]
+            if c:
+                t=f"fc{c[1:]}"; self.text.tag_configure(t,foreground=c)
+                s,e=self.text.index("sel.first"),self.text.index("sel.last"); self.text.tag_add(t,s,e)
+        except: pass
+
+    def _hl(self):
+        try:
+            c=colorchooser.askcolor(title="Highlight",color="#2D1B4E")[1]
+            if c:
+                t=f"bg{c[1:]}"; self.text.tag_configure(t,background=c)
+                s,e=self.text.index("sel.first"),self.text.index("sel.last"); self.text.tag_add(t,s,e)
+        except: pass
+
+    def _al(self,a):
+        try:
+            s,e=self.text.index("sel.first"),self.text.index("sel.last")
+            for x in ("left","center","right"): self.text.tag_remove(x,s,e)
+            self.text.tag_add(a,s,e)
+        except tk.TclError:
+            ln=self.text.index("insert").split(".")[0]
+            for x in ("left","center","right"): self.text.tag_remove(x,f"{ln}.0",f"{ln}.end")
+            self.text.tag_add(a,f"{ln}.0",f"{ln}.end")
+
+    def _bullet(self): self.text.insert("insert","\n• ")
+    def _hr(self):     self.text.insert("insert","\n"+"─"*60+"\n")
+
+    def _clr(self):
+        try:
+            s,e=self.text.index("sel.first"),self.text.index("sel.last")
+            for t in self.text.tag_names(): self.text.tag_remove(t,s,e)
+        except: pass
+
+    def get(self):    return self.text.get("1.0","end-1c")
+    def set(self,t):  self.text.delete("1.0",tk.END); self.text.insert("1.0",t)
+    def clear(self):  self.text.delete("1.0",tk.END)
+
+
+# ╔══════════════════════════════════════════╗
+# ║             TRADE ROW WIDGET             ║
+# ╚══════════════════════════════════════════╝
+
+class TradeRow(tk.Frame):
+    def __init__(self, parent, idx, data=None, on_del=None, **kw):
+        super().__init__(parent, bg=BG_CARD, pady=3, **kw)
+        self.idx, self.on_del = idx, on_del
+        data = data or {}
+        self.vars = {}
+        fields = [("Time","time",6),("Symbol","symbol",7),("Dir","direction",6),
+                  ("Entry $","entry",8),("Exit $","exit",8),("Size","size",5),
+                  ("P&L $","pnl",8),("Notes","notes",18)]
+        col = 0
+        for lbl,key,w in fields:
+            tk.Label(self,text=lbl,font=FONT_TINY,bg=BG_CARD,fg=TEXT_SEC).grid(row=0,column=col,padx=(5,1),sticky="w")
+            v = tk.StringVar(value=data.get(key,""))
+            self.vars[key] = v
+            ent = tk.Entry(self,textvariable=v,width=w,bg=BG_INPUT,fg=TEXT_PRI,font=FONT_TINY,
+                           relief="flat",bd=4,insertbackground=ACCENT_PRI,
+                           highlightthickness=1,highlightbackground=BORDER,highlightcolor=ACCENT_PRI)
+            ent.grid(row=1,column=col,padx=(5,1),pady=2,sticky="ew")
+            col+=1
+        dir_cb = ttk.Combobox(self,textvariable=self.vars["direction"],
+                              values=["LONG","SHORT","FLAT"],width=5,font=FONT_TINY,state="normal")
+        dir_cb.grid(row=1,column=2,padx=(5,1),pady=2,sticky="ew")
+        tk.Label(self,text="HH:MM",font=FONT_TINY,bg=BG_CARD,fg=TEXT_DIM).grid(row=2,column=0,padx=5,sticky="w")
+        tk.Button(self,text="✕",command=self._del,bg=ACCENT_RED,fg="white",font=FONT_TINY,
+                  relief="flat",bd=0,padx=5,pady=3,cursor="hand2",
+                  activebackground="#BE123C").grid(row=1,column=col,padx=5)
+        tk.Frame(self,bg=BORDER,height=1).grid(row=3,column=0,columnspan=col+1,sticky="ew",padx=4,pady=2)
+
+    def _del(self):
+        if self.on_del: self.on_del(self.idx)
+
+    def get_data(self): return {k:v.get() for k,v in self.vars.items()}
+
+
+# ╔══════════════════════════════════════════╗
+# ║           IMAGE VIEWER PANEL             ║
+# ╚══════════════════════════════════════════╝
+
+class ImagePanel(tk.Frame):
+    def __init__(self, parent, images=None, on_change=None, **kw):
+        super().__init__(parent, bg=BG_CARD, **kw)
+        self.images, self.on_change = list(images or []), on_change
+        self._tki = []
+        self._build()
+
+    def _build(self):
+        h = tk.Frame(self,bg=BG_CARD)
+        h.pack(fill="x",padx=10,pady=(10,5))
+        tk.Label(h,text="📸  SCREENSHOTS & CHARTS",font=FONT_SUB,bg=BG_CARD,fg=ACCENT_TEA).pack(side="left")
+        SBtn(h,"+ Add Image",self._add,s="teal").pack(side="right")
+        self.gf = tk.Frame(self,bg=BG_CARD)
+        self.gf.pack(fill="both",expand=True,padx=10,pady=5)
+        self._render()
+
+    def _render(self):
+        for w in self.gf.winfo_children(): w.destroy()
+        self._tki.clear()
+        if not self.images:
+            tk.Label(self.gf,text="No images added. Click '+ Add Image' to upload chart screenshots.",
+                     font=FONT_SMALL,bg=BG_CARD,fg=TEXT_DIM,justify="center").pack(pady=30)
+            return
+        for i,path in enumerate(self.images):
+            cell=tk.Frame(self.gf,bg=BG_INPUT,highlightthickness=1,highlightbackground=BORDER)
+            cell.grid(row=i//3,column=i%3,padx=5,pady=5)
+            try:
+                if PIL_AVAILABLE and os.path.exists(path):
+                    img=Image.open(path); img.thumbnail((200,150))
+                    tki=ImageTk.PhotoImage(img); self._tki.append(tki)
+                    lb=tk.Label(cell,image=tki,bg=BG_INPUT,cursor="hand2")
+                    lb.pack(padx=4,pady=4)
+                    lb.bind("<Button-1>",lambda e,p=path:self._view(p))
+                else:
+                    tk.Label(cell,text="🖼️\n"+os.path.basename(path),font=FONT_SMALL,
+                             bg=BG_INPUT,fg=TEXT_SEC,wraplength=180).pack(padx=5,pady=20)
+            except: tk.Label(cell,text="⚠ Error",font=FONT_SMALL,bg=BG_INPUT,fg=ACCENT_RED).pack(pady=10)
+            tk.Label(cell,text=os.path.basename(path),font=FONT_TINY,bg=BG_INPUT,fg=TEXT_DIM,wraplength=190).pack()
+            tk.Button(cell,text="Remove",font=FONT_TINY,bg=ACCENT_RED,fg="white",relief="flat",bd=0,
+                      padx=5,pady=2,cursor="hand2",command=lambda idx=i:self._rem(idx),
+                      activebackground="#BE123C").pack(pady=(0,5))
+
+    def _add(self):
+        paths=filedialog.askopenfilenames(title="Select Screenshots",
+            filetypes=[("Images","*.png *.jpg *.jpeg *.gif *.bmp"),("All","*.*")])
+        for p in paths:
+            dest=IMAGES_DIR/os.path.basename(p)
+            if not dest.exists(): shutil.copy2(p,dest)
+            if str(dest) not in self.images: self.images.append(str(dest))
+        self._render()
+        if self.on_change: self.on_change(self.images)
+
+    def _rem(self,idx):
+        if messagebox.askyesno("Remove","Remove this image?"):
+            self.images.pop(idx); self._render()
+            if self.on_change: self.on_change(self.images)
+
+    def _view(self,path):
+        if not PIL_AVAILABLE: return
+        win=tk.Toplevel(); win.title(os.path.basename(path)); win.configure(bg=BG_DARK)
+        try:
+            img=Image.open(path); img.thumbnail((win.winfo_screenwidth()-100,win.winfo_screenheight()-100))
+            tki=ImageTk.PhotoImage(img); lb=tk.Label(win,image=tki,bg=BG_DARK); lb.image=tki; lb.pack(padx=10,pady=10)
+        except Exception as ex: tk.Label(win,text=f"Error: {ex}",bg=BG_DARK,fg=ACCENT_RED).pack()
+
+
+# ╔══════════════════════════════════════════╗
+# ║              LOGIN WINDOW                ║
+# ╚══════════════════════════════════════════╝
+
+class LoginWindow(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(APP_NAME)
+        self.geometry("540x660")
+        self.resizable(False,False)
+        self.configure(bg=BG_DARK)
+        sw,sh=self.winfo_screenwidth(),self.winfo_screenheight()
+        self.geometry(f"540x660+{(sw-540)//2}+{(sh-660)//2}")
+        self._build()
+
+    def _build(self):
+        cv=tk.Canvas(self,bg=BG_DARK,highlightthickness=0)
+        cv.place(x=0,y=0,relwidth=1,relheight=1)
+        for i in range(0,540,36): cv.create_line(i,0,i,660,fill="#0F0C1F",width=1)
+        for j in range(0,660,36): cv.create_line(0,j,540,j,fill="#0F0C1F",width=1)
+        # Glow
+        for r in range(100,0,-8):
+            a=int(255*(1-r/100)*0.18)
+            cv.create_oval(270-r,110-r,270+r,110+r,fill=f"#{a:02x}00{min(a+30,255):02x}",outline="")
+
+        card=tk.Frame(self,bg=BG_PANEL,relief="flat")
+        card.place(relx=0.5,rely=0.5,anchor="center",width=420,height=520)
+        tk.Frame(card,bg=ACCENT_PRI,height=4).pack(fill="x")
+        inner=tk.Frame(card,bg=BG_PANEL); inner.pack(fill="both",expand=True,padx=44,pady=30)
+
+        icon=tk.Frame(inner,bg=ACCENT_PRI,width=64,height=64); icon.pack(pady=(0,16)); icon.pack_propagate(False)
+        tk.Label(icon,text="📈",font=("Segoe UI Emoji",30),bg=ACCENT_PRI).place(relx=0.5,rely=0.5,anchor="center")
+        tk.Label(inner,text="TRADING JOURNAL",font=("Georgia",17,"bold"),bg=BG_PANEL,fg=TEXT_PRI).pack()
+        tk.Label(inner,text="v3.0 Professional Edition",font=("Georgia",9),bg=BG_PANEL,fg=ACCENT_LIT).pack(pady=(2,28))
+
+        def field(lbl,var,show=None):
+            tk.Label(inner,text=lbl,font=("Georgia",8,"bold"),bg=BG_PANEL,fg=TEXT_SEC,anchor="w").pack(fill="x")
+            frm=tk.Frame(inner,bg=BG_INPUT,highlightbackground=BORDER,highlightthickness=1,highlightcolor=ACCENT_PRI)
+            frm.pack(fill="x",pady=(4,16))
+            kw=dict(textvariable=var,bg=BG_INPUT,fg=TEXT_PRI,font=FONT_BODY,relief="flat",bd=8,insertbackground=ACCENT_PRI)
+            if show: kw["show"]=show
+            e=tk.Entry(frm,**kw); e.pack(fill="x")
+            return e
+
+        self.uv,self.pv=tk.StringVar(),tk.StringVar()
+        self.ue=field("USERNAME",self.uv)
+        self.pe=field("PASSWORD",self.pv,show="●")
+        self.spw=tk.BooleanVar()
+        tk.Checkbutton(inner,text="Show password",variable=self.spw,
+                       command=lambda:self.pe.config(show="" if self.spw.get() else "●"),
+                       bg=BG_PANEL,fg=TEXT_DIM,selectcolor=BG_PANEL,activebackground=BG_PANEL,
+                       font=FONT_SMALL,bd=0,cursor="hand2").pack(anchor="w",pady=(0,20))
+        tk.Button(inner,text="SIGN IN  →",command=self._login,bg=ACCENT_PRI,fg=BG_DEEP,
+                  font=("Georgia",11,"bold"),relief="flat",bd=0,pady=12,cursor="hand2",
+                  activebackground=ACCENT_SEC,activeforeground=TEXT_PRI).pack(fill="x")
+        self.err=tk.Label(inner,text="",font=FONT_SMALL,bg=BG_PANEL,fg=ACCENT_RED); self.err.pack(pady=(10,0))
+        self.bind("<Return>",lambda e:self._login()); self.ue.focus_set()
+        tk.Label(self,text="© Andy Covert — Private & Confidential",font=FONT_TINY,bg=BG_DARK,fg=TEXT_DIM).place(relx=0.5,rely=0.97,anchor="center")
+
+    def _login(self):
+        u,h=self.uv.get().strip(),hash_pw(self.pv.get())
+        if u in CREDENTIALS and CREDENTIALS[u]==h:
+            self.destroy(); JournalApp(u).mainloop()
+        else:
+            self.err.config(text="✗  Invalid username or password")
+            self.pe.delete(0,tk.END)
+            self.after(3000,lambda:self.err.config(text=""))
+
+
+# ╔══════════════════════════════════════════╗
+# ║           MAIN JOURNAL APP               ║
+# ╚══════════════════════════════════════════╝
+
+class JournalApp(tk.Tk):
+    def __init__(self, username):
+        super().__init__()
+        self.username = username
+        self.current_date = today_str()
+        self.current_entry = load_entry(self.current_date)
+        self.trade_rows = []
+        self._unsaved = False
+
+        self.title(f"{APP_NAME}  —  {username}")
+        self.geometry("1520x940")
+        self.minsize(1200,720)
+        self.configure(bg=BG_DARK)
+        sw,sh=self.winfo_screenwidth(),self.winfo_screenheight()
+        self.geometry(f"1520x940+{max(0,(sw-1520)//2)}+{max(0,(sh-940)//2)}")
+        self._styles()
+        self._build()
+        self._load_ui()
+        self._clock()
+        self.protocol("WM_DELETE_WINDOW",self._close)
+
+    def _styles(self):
+        s=ttk.Style(); s.theme_use("default")
+        s.configure("J.TNotebook",background=BG_DARK,borderwidth=0)
+        s.configure("J.TNotebook.Tab",background=BG_CARD,foreground=TEXT_SEC,padding=[14,7],font=FONT_BTN,borderwidth=0)
+        s.map("J.TNotebook.Tab",background=[("selected",BG_PANEL)],foreground=[("selected",ACCENT_PRI)])
+        s.configure("TScrollbar",background=BG_CARD,troughcolor=BG_DARK,bordercolor=BG_DARK,arrowcolor=ACCENT_PRI)
+        s.configure("TCombobox",fieldbackground=BG_INPUT,background=BG_INPUT,foreground=TEXT_PRI,
+                    selectbackground=ACCENT_SEC,selectforeground=TEXT_PRI)
+        s.configure("Purple.Treeview",background=BG_INPUT,foreground=TEXT_PRI,fieldbackground=BG_INPUT,
+                    rowheight=24,font=FONT_SMALL)
+        s.configure("Purple.Treeview.Heading",background=BG_CARD,foreground=ACCENT_LIT,
+                    font=("Georgia",9,"bold"),relief="flat")
+        s.map("Purple.Treeview",background=[("selected",ACCENT_SEC)],foreground=[("selected",TEXT_PRI)])
+
+    def _clock(self):
+        t,tz=ny_time()
+        self.clock_lbl.config(text=f"🕐  NY  {t}  {tz}")
+        self.after(1000,self._clock)
+
+    # ── TITLEBAR ──────────────────────────────────────────
+    def _build(self):
+        bar=tk.Frame(self,bg=BG_PANEL,height=54); bar.pack(fill="x"); bar.pack_propagate(False)
+        tk.Label(bar,text="📈",font=("Segoe UI Emoji",20),bg=BG_PANEL).pack(side="left",padx=(16,4),pady=8)
+        tk.Label(bar,text="TRADING JOURNAL",font=("Georgia",14,"bold"),bg=BG_PANEL,fg=TEXT_PRI).pack(side="left",pady=8)
+        tk.Label(bar,text="  v3.0 Professional",font=("Georgia",9),bg=BG_PANEL,fg=ACCENT_LIT).pack(side="left",pady=8)
+        right=tk.Frame(bar,bg=BG_PANEL); right.pack(side="right",padx=16)
+        self.save_lbl=tk.Label(right,text="● Saved",font=FONT_SMALL,bg=BG_PANEL,fg=ACCENT_GRN); self.save_lbl.pack(side="right",padx=10)
+        tk.Label(right,text=f"👤  {self.username}",font=FONT_SMALL,bg=BG_PANEL,fg=TEXT_SEC).pack(side="right",padx=10)
+        self.clock_lbl=tk.Label(right,text="",font=FONT_CLOCK,bg=BG_PANEL,fg=ACCENT_LIT); self.clock_lbl.pack(side="right",padx=16)
+        tk.Frame(self,bg=ACCENT_PRI,height=2).pack(fill="x")
+
+        main=tk.Frame(self,bg=BG_DARK); main.pack(fill="both",expand=True)
+        self._sidebar(main)
+        content=tk.Frame(main,bg=BG_DARK); content.pack(side="left",fill="both",expand=True)
+        self._toolbar(content)
+        self._notebook(content)
+
+    def _sidebar(self,parent):
+        sb=tk.Frame(parent,bg=BG_PANEL,width=230); sb.pack(side="left",fill="y"); sb.pack_propagate(False)
+        tk.Label(sb,text="ENTRIES",font=("Georgia",8,"bold"),bg=BG_PANEL,fg=TEXT_DIM).pack(padx=16,pady=(16,6),anchor="w")
+        SBtn(sb,"+ New Entry",self._new_entry,s="pri").pack(fill="x",padx=12,pady=(0,6))
+        lf=tk.Frame(sb,bg=BG_PANEL); lf.pack(fill="both",expand=True)
+        vsb=ttk.Scrollbar(lf); vsb.pack(side="right",fill="y")
+        self.elist=tk.Listbox(lf,bg=BG_PANEL,fg=TEXT_SEC,selectbackground=ACCENT_SEC,selectforeground=TEXT_PRI,
+                              font=FONT_SMALL,relief="flat",bd=0,highlightthickness=0,
+                              yscrollcommand=vsb.set,cursor="hand2",activestyle="none")
+        self.elist.pack(fill="both",expand=True)
+        vsb.config(command=self.elist.yview)
+        self.elist.bind("<<ListboxSelect>>",self._select_entry)
+        self._refresh_list()
+        tk.Frame(sb,bg=BORDER,height=1).pack(fill="x",pady=8)
+        tk.Label(sb,text=f"Today: {today_str()}",font=FONT_SMALL,bg=BG_PANEL,fg=TEXT_DIM).pack(padx=16,pady=4,anchor="w")
+        SBtn(sb,"🗑  Delete Entry",self._del_entry,s="red").pack(fill="x",padx=12,pady=(4,12))
+
+    def _toolbar(self,parent):
+        tb=tk.Frame(parent,bg=BG_CARD,pady=8); tb.pack(fill="x")
+        left=tk.Frame(tb,bg=BG_CARD); left.pack(side="left",padx=12)
+        for lbl,attr,w,dflt in [("DATE:","date_var",12,self.current_date),("TITLE:","title_var",28,"")]:
+            tk.Label(left,text=lbl,font=("Georgia",8,"bold"),bg=BG_CARD,fg=TEXT_DIM).pack(side="left",padx=(10,4))
+            setattr(self,attr,tk.StringVar(value=dflt))
+            tk.Entry(left,textvariable=getattr(self,attr),width=w,bg=BG_INPUT,fg=ACCENT_LIT,font=FONT_BODY,
+                     relief="flat",bd=6,insertbackground=ACCENT_PRI,
+                     highlightthickness=1,highlightbackground=BORDER).pack(side="left")
+        tk.Label(left,text="  BIAS:",font=("Georgia",8,"bold"),bg=BG_CARD,fg=TEXT_DIM).pack(side="left",padx=(10,4))
+        self.bias_var=tk.StringVar(value="Neutral")
+        ttk.Combobox(left,textvariable=self.bias_var,values=["Bullish","Bearish","Neutral","Mixed"],
+                     width=9,font=FONT_SMALL,state="readonly").pack(side="left")
+        self.bias_var.trace_add("write",lambda *a:self._auto_check("market_bias_set",True))
+        right=tk.Frame(tb,bg=BG_CARD); right.pack(side="right",padx=12)
+        SBtn(right,"💾  Save",self._save,s="pri").pack(side="right",padx=3)
+        SBtn(right,"📤  Export",self._export,s="ghost").pack(side="right",padx=3)
+        if GOOGLE_AVAILABLE: SBtn(right,"☁  Google Doc",self._gdoc,s="teal").pack(side="right",padx=3)
+
+    def _notebook(self,parent):
+        self.nb=ttk.Notebook(parent,style="J.TNotebook"); self.nb.pack(fill="both",expand=True)
+        self._tab_daily_dash()
+        self._tab_alltime_dash()
+        self._tab_notes()
+        self._tab_trades()
+        self._tab_images()
+        self._tab_summary()
+        self._tab_emotions()
+        self._tab_pretrade()
+
+    # ══════════════════════════════════════════════════════
+    # TAB 0 — DAILY DASHBOARD  (auto-checklist)
+    # ══════════════════════════════════════════════════════
+    def _tab_daily_dash(self):
+        frame=tk.Frame(self.nb,bg=BG_PANEL); self.nb.add(frame,text="  📋  Daily Dashboard  ")
+        self.daily_dash_frame=frame
+        self._render_daily_dash()
+
+    def _render_daily_dash(self):
+        for w in self.daily_dash_frame.winfo_children(): w.destroy()
+        inner=scrollable(self.daily_dash_frame,BG_PANEL)
+
+        # Header
+        hdr=tk.Frame(inner,bg=BG_PANEL); hdr.pack(fill="x",padx=20,pady=(16,4))
+        tk.Label(hdr,text=f"DAILY DASHBOARD — {self.current_date}",font=FONT_HEAD,bg=BG_PANEL,fg=TEXT_PRI).pack(side="left")
+        SBtn(hdr,"↺ Refresh",self._render_daily_dash,s="vio").pack(side="right")
+        tk.Frame(inner,bg=ACCENT_PRI,height=2).pack(fill="x",padx=20,pady=(0,12))
+
+        # Two column layout
+        cols=tk.Frame(inner,bg=BG_PANEL); cols.pack(fill="both",expand=True,padx=20,pady=4)
+        cols.columnconfigure(0,weight=2); cols.columnconfigure(1,weight=1)
+
+        left=tk.Frame(cols,bg=BG_PANEL); left.grid(row=0,column=0,sticky="nsew",padx=(0,8))
+        right=tk.Frame(cols,bg=BG_PANEL); right.grid(row=0,column=1,sticky="nsew")
+
+        # ── Progress ring (right panel top)
+        self._build_progress_ring(right)
+
+        # ── Today's quick stats (right panel)
+        self._build_today_stats(right)
+
+        # ── Accountability Checklist (left panel)
+        cl_card=tk.Frame(left,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER)
+        cl_card.pack(fill="x",pady=(0,10))
+        tk.Frame(cl_card,bg=ACCENT_PRI,height=3).pack(fill="x")
+        tk.Label(cl_card,text="📋  DAILY ACCOUNTABILITY CHECKLIST",font=FONT_SUB,bg=BG_CARD,fg=ACCENT_PRI).pack(anchor="w",padx=14,pady=(8,2))
+        tk.Label(cl_card,
+                 text="These boxes are checked AUTOMATICALLY by the system when you complete each section.\nYou cannot manually check them — complete the actual work to earn each check.",
+                 font=FONT_TINY,bg=BG_CARD,fg=TEXT_DIM,justify="left",wraplength=560).pack(anchor="w",padx=14,pady=(0,8))
+
+        self.chk_labels={}
+        cl=self.current_entry.get("checklist",{})
+        for key,label,hint in DAILY_CHECKLIST:
+            done=cl.get(key,False)
+            row=tk.Frame(cl_card,bg=BG_CARD); row.pack(fill="x",padx=14,pady=3)
+            # Checkbox indicator (NOT interactive)
+            indicator=tk.Label(row,text="✓" if done else "○",
+                               font=("Georgia",13,"bold"),
+                               bg=CHK_ON if done else CHK_OFF,fg="white" if done else TEXT_DIM,
+                               width=2,relief="flat",bd=0,pady=2)
+            indicator.pack(side="left",padx=(0,10))
+            tk.Label(row,text=label,font=("Consolas",10,"bold" if done else "normal"),
+                     bg=BG_CARD,fg=ACCENT_GRN if done else TEXT_PRI).pack(side="left")
+            if not done:
+                tk.Label(row,text=f"  ← {hint}",font=FONT_TINY,bg=BG_CARD,fg=TEXT_DIM).pack(side="left")
+            self.chk_labels[key]=indicator
+        tk.Frame(cl_card,bg=BG_PANEL,height=8).pack()
+
+        # ── Today's trade mini-table
+        self._build_today_trades_table(left)
+
+    def _build_progress_ring(self,parent):
+        """Draw a progress donut ring on canvas."""
+        done,total=checklist_completion(self.current_entry)
+        pct=int(done/total*100) if total else 0
+
+        card=tk.Frame(parent,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER)
+        card.pack(fill="x",pady=(0,8))
+        tk.Frame(card,bg=ACCENT_GLO,height=3).pack(fill="x")
+        tk.Label(card,text="TODAY'S PROGRESS",font=FONT_SUB,bg=BG_CARD,fg=ACCENT_GLO).pack(pady=(8,4))
+
+        cv=tk.Canvas(card,bg=BG_CARD,highlightthickness=0,width=160,height=160)
+        cv.pack()
+
+        def draw_ring():
+            cv.delete("all")
+            cx,cy,r=80,80,58
+            # Background ring
+            cv.create_arc(cx-r,cy-r,cx+r,cy+r,start=0,extent=359.9,
+                          outline=BORDER,width=14,style="arc")
+            # Fill arc
+            if pct>0:
+                extent=pct/100*359.9
+                col=ACCENT_GRN if pct>=80 else ACCENT_PRI if pct>=50 else ACCENT_ORG
+                cv.create_arc(cx-r,cy-r,cx+r,cy+r,start=90,extent=-extent,
+                              outline=col,width=14,style="arc")
+            cv.create_text(cx,cy-10,text=f"{pct}%",font=("Georgia",20,"bold"),fill=TEXT_PRI)
+            cv.create_text(cx,cy+14,text=f"{done}/{total}",font=FONT_SMALL,fill=TEXT_SEC)
+            cv.create_text(cx,cy+28,text="completed",font=FONT_TINY,fill=TEXT_DIM)
+
+        cv.after(100,draw_ring)
+        status_col=ACCENT_GRN if pct==100 else ACCENT_PRI if pct>=50 else ACCENT_ORG
+        status_txt="🏆 Perfect Day!" if pct==100 else "🔥 Good Progress" if pct>=80 else "⚡ Keep Going" if pct>=50 else "📌 Just Starting"
+        tk.Label(card,text=status_txt,font=("Georgia",10,"bold"),bg=BG_CARD,fg=status_col).pack(pady=(4,10))
+
+    def _build_today_stats(self,parent):
+        trades=[r.get_data() for r in self.trade_rows]
+        pnl=sum(float(t.get("pnl",0) or 0) for t in trades if t.get("pnl"))
+        wins=sum(1 for t in trades if float(t.get("pnl",0) or 0)>0)
+        losses=sum(1 for t in trades if float(t.get("pnl",0) or 0)<0)
+        wr=f"{wins/(wins+losses)*100:.0f}%" if (wins+losses)>0 else "N/A"
+        pc=ACCENT_GRN if pnl>=0 else ACCENT_RED
+
+        card=tk.Frame(parent,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER)
+        card.pack(fill="x",pady=(0,8))
+        tk.Frame(card,bg=ACCENT_TEA,height=3).pack(fill="x")
+        tk.Label(card,text="TODAY'S STATS",font=FONT_SUB,bg=BG_CARD,fg=ACCENT_TEA).pack(anchor="w",padx=14,pady=(8,4))
+        for lbl,val,col in [("Day P&L",f"${pnl:+.2f}",pc),("Trades",str(len(trades)),TEXT_PRI),
+                             ("Wins",str(wins),ACCENT_GRN),("Losses",str(losses),ACCENT_RED),("Win Rate",wr,ACCENT_LIT),
+                             ("Bias",self.bias_var.get(),ACCENT_PRI)]:
+            row=tk.Frame(card,bg=BG_CARD); row.pack(fill="x",padx=14,pady=2)
+            tk.Label(row,text=lbl,font=FONT_SMALL,bg=BG_CARD,fg=TEXT_DIM,width=12,anchor="w").pack(side="left")
+            tk.Label(row,text=val,font=("Georgia",11,"bold"),bg=BG_CARD,fg=col).pack(side="left")
+        tk.Frame(card,bg=BG_PANEL,height=8).pack()
+
+    def _build_today_trades_table(self,parent):
+        trades=[r.get_data() for r in self.trade_rows]
+        if not trades: return
+        card=tk.Frame(parent,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER)
+        card.pack(fill="x",pady=(0,10))
+        tk.Frame(card,bg=ACCENT_GLD,height=3).pack(fill="x")
+        tk.Label(card,text=f"TODAY'S TRADE RECAP  ({len(trades)} trades)",font=FONT_SUB,bg=BG_CARD,fg=ACCENT_GLD).pack(anchor="w",padx=14,pady=(8,4))
+        cols=["Time","Symbol","Dir","Entry","Exit","P&L","Notes"]
+        tf=tk.Frame(card,bg=BG_CARD); tf.pack(fill="x",padx=14,pady=(0,10))
+        tree=ttk.Treeview(tf,columns=cols,show="headings",style="Purple.Treeview",height=min(len(trades)+1,8))
+        wsz=[60,70,60,80,80,80,200]
+        for c,w in zip(cols,wsz): tree.heading(c,text=c); tree.column(c,width=w,minwidth=40)
+        for t in trades:
+            try: pnl=float(t.get("pnl",0) or 0)
+            except: pnl=0
+            tag="w" if pnl>0 else "l" if pnl<0 else "f"
+            tree.insert("",tk.END,values=(t.get("time",""),t.get("symbol",""),t.get("direction",""),
+                                          t.get("entry",""),t.get("exit",""),f"${pnl:+.2f}",t.get("notes","")),tags=(tag,))
+        tree.tag_configure("w",foreground=ACCENT_GRN)
+        tree.tag_configure("l",foreground=ACCENT_RED)
+        tree.tag_configure("f",foreground=TEXT_SEC)
+        tree.pack(fill="x")
+
+    # ══════════════════════════════════════════════════════
+    # TAB 1 — ALL-TIME DASHBOARD
+    # ══════════════════════════════════════════════════════
+    def _tab_alltime_dash(self):
+        frame=tk.Frame(self.nb,bg=BG_PANEL); self.nb.add(frame,text="  🏠  All-Time Dashboard  ")
+        self.at_dash_frame=frame
+        self._render_alltime_dash()
+
+    def _render_alltime_dash(self):
+        for w in self.at_dash_frame.winfo_children(): w.destroy()
+        inner=scrollable(self.at_dash_frame,BG_PANEL)
+        inner.columnconfigure(0,weight=3); inner.columnconfigure(1,weight=2)
+
+        hdr=tk.Frame(inner,bg=BG_PANEL); hdr.grid(row=0,column=0,columnspan=2,sticky="ew",padx=20,pady=(16,4))
+        tk.Label(hdr,text="ALL-TIME PERFORMANCE DASHBOARD",font=FONT_HEAD,bg=BG_PANEL,fg=TEXT_PRI).pack(side="left")
+        SBtn(hdr,"↺ Refresh",self._render_alltime_dash,s="vio").pack(side="right")
+        tk.Frame(inner,bg=ACCENT_PRI,height=2).grid(row=1,column=0,columnspan=2,sticky="ew",padx=20,pady=(0,10))
+
+        all_e=load_all_entries()
+        all_t=[]
+        for e in all_e:
+            for t in e.get("trades",[]):
+                t["date"]=e.get("date",""); all_t.append(t)
+
+        # KPI cards
+        kpi=tk.Frame(inner,bg=BG_PANEL); kpi.grid(row=2,column=0,columnspan=2,sticky="ew",padx=20,pady=(0,10))
+        self._kpi_cards(kpi,all_t,all_e)
+
+        # Equity curve
+        eq=tk.Frame(inner,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER)
+        eq.grid(row=3,column=0,sticky="nsew",padx=(20,6),pady=(0,10))
+        tk.Label(eq,text="EQUITY CURVE",font=FONT_SUB,bg=BG_CARD,fg=ACCENT_PRI).pack(anchor="w",padx=12,pady=(10,0))
+        EquityCurve(eq,all_t,height=220).pack(fill="both",expand=True,padx=8,pady=8)
+
+        # DoW chart
+        dow=tk.Frame(inner,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER)
+        dow.grid(row=3,column=1,sticky="nsew",padx=(6,20),pady=(0,10))
+        self._dow_chart(dow,all_t)
+
+        # All-time trade table
+        tbl=tk.Frame(inner,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER)
+        tbl.grid(row=4,column=0,columnspan=2,sticky="ew",padx=20,pady=(0,10))
+        self._all_trades_table(tbl,all_t)
+
+        # Daily stats table
+        ds=tk.Frame(inner,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER)
+        ds.grid(row=5,column=0,columnspan=2,sticky="ew",padx=20,pady=(0,10))
+        self._daily_stats_table(ds,all_e)
+
+        # Protocol
+        pr=tk.Frame(inner,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER)
+        pr.grid(row=6,column=0,columnspan=2,sticky="ew",padx=20,pady=(0,20))
+        self._protocol_section(pr)
+
+    def _kpi_cards(self,parent,trades,entries):
+        pnl,wins,losses,total=0.0,0,0,0
+        best,worst=0.0,0.0
+        for t in trades:
+            try:
+                v=float(t.get("pnl",0) or 0); pnl+=v; total+=1
+                if v>0: wins+=1; best=max(best,v)
+                elif v<0: losses+=1; worst=min(worst,v)
+            except: pass
+        wr=wins/total*100 if total else 0
+        avg=pnl/total if total else 0
+        cards=[("TOTAL P&L",f"${pnl:+.2f}",ACCENT_GRN if pnl>=0 else ACCENT_RED),
+               ("TOTAL TRADES",str(total),ACCENT_PRI),
+               ("WIN RATE",f"{wr:.1f}%",ACCENT_GRN if wr>=50 else ACCENT_RED),
+               ("AVG TRADE",f"${avg:+.2f}",ACCENT_GRN if avg>=0 else ACCENT_RED),
+               ("BEST TRADE",f"${best:+.2f}",ACCENT_GRN),
+               ("WORST TRADE",f"${worst:+.2f}",ACCENT_RED),
+               ("WINS / LOSSES",f"{wins} / {losses}",ACCENT_LIT),
+               ("JOURNAL DAYS",str(len(entries)),ACCENT_TEA)]
+        for i,(lbl,val,col) in enumerate(cards):
+            c=tk.Frame(parent,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER,padx=16,pady=10)
+            c.grid(row=0,column=i,padx=4,pady=4,sticky="nsew"); parent.columnconfigure(i,weight=1)
+            tk.Label(c,text=lbl,font=("Georgia",7,"bold"),bg=BG_CARD,fg=TEXT_DIM).pack()
+            tk.Label(c,text=val,font=("Georgia",15,"bold"),bg=BG_CARD,fg=col).pack()
+
+    def _dow_chart(self,parent,trades):
+        tk.Label(parent,text="BEST DAYS OF THE WEEK",font=FONT_SUB,bg=BG_CARD,fg=ACCENT_PRI).pack(anchor="w",padx=12,pady=(10,4))
+        days=["Monday","Tuesday","Wednesday","Thursday","Friday"]
+        dp={d:[] for d in days}
+        for t in trades:
+            try:
+                v=float(t.get("pnl",0) or 0)
+                dt=datetime.datetime.strptime(t.get("date","X"),"%Y-%m-%d")
+                dow=calendar.day_name[dt.weekday()]
+                if dow in dp: dp[dow].append(v)
+            except: pass
+        avgs={d:sum(v)/len(v) if v else 0 for d,v in dp.items()}
+        mx=max(abs(v) for v in avgs.values()) or 1
+        cf=tk.Frame(parent,bg=BG_CARD); cf.pack(fill="both",expand=True,padx=12,pady=(0,8))
+        for day in days:
+            avg=avgs[day]; cnt=len(dp[day]); col=ACCENT_GRN if avg>=0 else ACCENT_RED
+            rf=tk.Frame(cf,bg=BG_CARD); rf.pack(fill="x",pady=4)
+            tk.Label(rf,text=day[:3],font=("Georgia",9,"bold"),bg=BG_CARD,fg=TEXT_SEC,width=4).pack(side="left",padx=(0,6))
+            bg=tk.Frame(rf,bg=BORDER,height=18); bg.pack(side="left",fill="x",expand=True); bg.pack_propagate(False)
+            if avg!=0:
+                tk.Frame(bg,bg=col,height=18).place(x=0,y=0,relwidth=min(abs(avg)/mx,1.0),height=18)
+            tk.Label(rf,text=f"${avg:+.0f} ({cnt}t)",font=FONT_TINY,bg=BG_CARD,fg=col,width=13).pack(side="left",padx=6)
+        best=max(avgs,key=lambda d:avgs[d]); worst=min(avgs,key=lambda d:avgs[d])
+        tk.Label(parent,text=f"✓ Best: {best}   ✗ Worst: {worst}",
+                 font=("Georgia",9,"bold"),bg=BG_CARD,fg=ACCENT_LIT).pack(pady=(0,10))
+
+    def _all_trades_table(self,parent,all_t):
+        tk.Label(parent,text="ALL-TIME TRADE LOG",font=FONT_SUB,bg=BG_CARD,fg=ACCENT_PRI).pack(anchor="w",padx=12,pady=(10,2))
+        tk.Label(parent,text=f"{len(all_t)} total trades",font=FONT_TINY,bg=BG_CARD,fg=TEXT_DIM).pack(anchor="w",padx=12,pady=(0,6))
+        cols=["Date","Time","Symbol","Dir","Entry","Exit","Size","P&L","Notes"]
+        tf=tk.Frame(parent,bg=BG_CARD); tf.pack(fill="x",padx=12,pady=(0,12))
+        vsb=ttk.Scrollbar(tf,orient="vertical"); hsb=ttk.Scrollbar(tf,orient="horizontal")
+        tree=ttk.Treeview(tf,columns=cols,show="headings",style="Purple.Treeview",height=10,
+                          yscrollcommand=vsb.set,xscrollcommand=hsb.set)
+        vsb.config(command=tree.yview); hsb.config(command=tree.xview)
+        vsb.pack(side="right",fill="y"); hsb.pack(side="bottom",fill="x"); tree.pack(fill="both",expand=True)
+        for c,w in zip(cols,[90,60,70,60,80,80,60,80,200]): tree.heading(c,text=c); tree.column(c,width=w,minwidth=40)
+        for t in sorted(all_t,key=lambda x:x.get("date",""),reverse=True):
+            try: pnl=float(t.get("pnl",0) or 0)
+            except: pnl=0
+            tag="w" if pnl>0 else "l" if pnl<0 else "f"
+            tree.insert("",tk.END,values=(t.get("date",""),t.get("time",""),t.get("symbol",""),
+                                          t.get("direction",""),t.get("entry",""),t.get("exit",""),
+                                          t.get("size",""),f"${pnl:+.2f}",t.get("notes","")),tags=(tag,))
+        tree.tag_configure("w",foreground=ACCENT_GRN); tree.tag_configure("l",foreground=ACCENT_RED)
+        tree.tag_configure("f",foreground=TEXT_SEC)
+
+    def _daily_stats_table(self,parent,entries):
+        tk.Label(parent,text="DAILY STATISTICS",font=FONT_SUB,bg=BG_CARD,fg=ACCENT_PRI).pack(anchor="w",padx=12,pady=(10,4))
+        cols=["Date","Bias","Trades","Wins","Losses","Win%","P&L","Mood","Plan%","Complete%"]
+        tf=tk.Frame(parent,bg=BG_CARD); tf.pack(fill="x",padx=12,pady=(0,12))
+        vsb=ttk.Scrollbar(tf,orient="vertical")
+        tree=ttk.Treeview(tf,columns=cols,show="headings",style="Purple.Treeview",height=8,yscrollcommand=vsb.set)
+        vsb.config(command=tree.yview); vsb.pack(side="right",fill="y"); tree.pack(fill="both",expand=True)
+        for c,w in zip(cols,[90,75,60,50,60,60,80,75,65,80]): tree.heading(c,text=c); tree.column(c,width=w,minwidth=40)
+        for e in sorted(entries,key=lambda x:x.get("date",""),reverse=True):
+            trades=e.get("trades",[]); pnl,wins,losses=0.0,0,0
+            for t in trades:
+                try:
+                    v=float(t.get("pnl",0) or 0); pnl+=v
+                    if v>0: wins+=1
+                    elif v<0: losses+=1
+                except: pass
+            total=wins+losses; wr=f"{wins/total*100:.0f}%" if total else "N/A"
+            s=e.get("summary",{}); em=e.get("emotions",{})
+            done,mx=checklist_completion(e)
+            tag="w" if pnl>0 else "l" if pnl<0 else "f"
+            tree.insert("",tk.END,values=(e.get("date",""),e.get("market_bias",""),len(trades),wins,losses,wr,
+                                          f"${pnl:+.2f}",s.get("mood",""),
+                                          f"{s.get('adherence','')}%",f"{done}/{mx}"),tags=(tag,))
+        tree.tag_configure("w",foreground=ACCENT_GRN); tree.tag_configure("l",foreground=ACCENT_RED)
+        tree.tag_configure("f",foreground=TEXT_SEC)
+
+    def _protocol_section(self,parent):
+        hdr=tk.Frame(parent,bg=BG_CARD); hdr.pack(fill="x",padx=12,pady=(10,4))
+        tk.Label(hdr,text="📋  TRADING PROTOCOL & RULES",font=FONT_SUB,bg=BG_CARD,fg=ACCENT_GLO).pack(side="left")
+        SBtn(hdr,"💾 Save Rules",self._save_protocol,s="vio").pack(side="right")
+        tk.Label(parent,text="Your personal trading rules — displayed here for daily reference.",
+                 font=FONT_TINY,bg=BG_CARD,fg=TEXT_DIM).pack(anchor="w",padx=12,pady=(0,6))
+        self.protocol_editor=RTE(parent,height=12)
+        self.protocol_editor.pack(fill="x",padx=12,pady=(0,12))
+        proto=load_protocol()
+        if proto.get("rules"): self.protocol_editor.set(proto["rules"])
+
+    def _save_protocol(self):
+        save_protocol({"rules":self.protocol_editor.get()})
+        messagebox.showinfo("Saved","Trading rules saved!")
+
+    # ══════════════════════════════════════════════════════
+    # TAB 2 — JOURNAL NOTES
+    # ══════════════════════════════════════════════════════
+    def _tab_notes(self):
+        frame=tk.Frame(self.nb,bg=BG_PANEL); self.nb.add(frame,text="  📝  Journal Notes  ")
+        hdr=tk.Frame(frame,bg=BG_PANEL); hdr.pack(fill="x",padx=20,pady=(14,4))
+        tk.Label(hdr,text="DAILY JOURNAL NOTES",font=FONT_HEAD,bg=BG_PANEL,fg=TEXT_PRI).pack(side="left")
+        SBtn(hdr,"✔ Submit Notes",lambda:self._submit_section("notes"),s="grn").pack(side="right")
+        tk.Label(hdr,text="  Ctrl+B Bold • Ctrl+I Italic • Ctrl+U Underline",font=FONT_TINY,bg=BG_PANEL,fg=TEXT_DIM).pack(side="left",padx=10)
+        self.notes_editor=RTE(frame,height=30)
+        self.notes_editor.pack(fill="both",expand=True,padx=20,pady=(0,20))
+        self.notes_editor.text.bind("<<Modified>>",self._mark_unsaved)
+
+    # ══════════════════════════════════════════════════════
+    # TAB 3 — TRADE LOG
+    # ══════════════════════════════════════════════════════
+    def _tab_trades(self):
+        frame=tk.Frame(self.nb,bg=BG_PANEL); self.nb.add(frame,text="  📊  Trade Log  ")
+        hdr=tk.Frame(frame,bg=BG_PANEL); hdr.pack(fill="x",padx=20,pady=(14,4))
+        tk.Label(hdr,text="TRADE LOG",font=FONT_HEAD,bg=BG_PANEL,fg=TEXT_PRI).pack(side="left")
+        right=tk.Frame(hdr,bg=BG_PANEL); right.pack(side="right")
+        SBtn(right,"✔ Submit Trades",lambda:self._submit_section("trades"),s="grn").pack(side="right",padx=4)
+        SBtn(right,"+ Add Trade",self._add_trade,s="pri").pack(side="right",padx=4)
+        self.stats_frame=tk.Frame(frame,bg=BG_CARD); self.stats_frame.pack(fill="x",padx=20,pady=(0,6))
+        self._stats_bar()
+        container=tk.Frame(frame,bg=BG_PANEL); container.pack(fill="both",expand=True,padx=20,pady=(0,20))
+        cv=tk.Canvas(container,bg=BG_PANEL,highlightthickness=0)
+        vsb=ttk.Scrollbar(container,command=cv.yview)
+        self.trades_frame=tk.Frame(cv,bg=BG_PANEL)
+        self.trades_frame.bind("<Configure>",lambda e:cv.configure(scrollregion=cv.bbox("all")))
+        cv.create_window((0,0),window=self.trades_frame,anchor="nw")
+        cv.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right",fill="y"); cv.pack(fill="both",expand=True)
+
+    def _stats_bar(self):
+        for w in self.stats_frame.winfo_children(): w.destroy()
+        trades=[r.get_data() for r in self.trade_rows]
+        pnl,wins,losses=0.0,0,0
+        for t in trades:
+            try:
+                v=float(t.get("pnl",0) or 0); pnl+=v
+                if v>0: wins+=1
+                elif v<0: losses+=1
+            except: pass
+        total=wins+losses; wr=wins/total*100 if total else 0; pc=ACCENT_GRN if pnl>=0 else ACCENT_RED
+        for lbl,val,col in [("Trades",str(len(trades)),TEXT_PRI),("Wins",str(wins),ACCENT_GRN),
+                             ("Losses",str(losses),ACCENT_RED),("Win Rate",f"{wr:.1f}%",ACCENT_TEA),
+                             ("Day P&L",f"${pnl:+.2f}",pc)]:
+            c=tk.Frame(self.stats_frame,bg=BG_CARD,padx=20,pady=8); c.pack(side="left",padx=6)
+            tk.Label(c,text=lbl,font=FONT_TINY,bg=BG_CARD,fg=TEXT_DIM).pack()
+            tk.Label(c,text=val,font=("Georgia",12,"bold"),bg=BG_CARD,fg=col).pack()
+
+    def _add_trade(self,data=None):
+        idx=len(self.trade_rows)
+        row=TradeRow(self.trades_frame,idx,data,on_del=self._del_trade)
+        row.pack(fill="x",pady=2)
+        self.trade_rows.append(row)
+        self._stats_bar(); self._mark_unsaved()
+
+    def _del_trade(self,idx):
+        if idx<len(self.trade_rows):
+            self.trade_rows[idx].destroy(); self.trade_rows.pop(idx)
+            for i,r in enumerate(self.trade_rows): r.idx=i
+            self._stats_bar(); self._mark_unsaved()
+
+    # ══════════════════════════════════════════════════════
+    # TAB 4 — SCREENSHOTS
+    # ══════════════════════════════════════════════════════
+    def _tab_images(self):
+        frame=tk.Frame(self.nb,bg=BG_PANEL); self.nb.add(frame,text="  📸  Screenshots  ")
+        hdr=tk.Frame(frame,bg=BG_PANEL); hdr.pack(fill="x",padx=20,pady=(14,4))
+        tk.Label(hdr,text="CHART SCREENSHOTS",font=FONT_HEAD,bg=BG_PANEL,fg=TEXT_PRI).pack(side="left")
+        SBtn(hdr,"✔ Mark Screenshots Done",lambda:self._submit_section("screenshots"),s="grn").pack(side="right")
+        self.img_panel=ImagePanel(frame,images=self.current_entry.get("images",[]),on_change=self._on_img_change)
+        self.img_panel.pack(fill="both",expand=True,padx=20,pady=(0,20))
+
+    def _on_img_change(self,imgs):
+        self.current_entry["images"]=imgs; self._mark_unsaved()
+
+    # ══════════════════════════════════════════════════════
+    # TAB 5 — DAILY SUMMARY
+    # ══════════════════════════════════════════════════════
+    def _tab_summary(self):
+        frame=tk.Frame(self.nb,bg=BG_PANEL); self.nb.add(frame,text="  📈  Daily Summary  ")
+        inner=scrollable(frame,BG_PANEL)
+        hdr=tk.Frame(inner,bg=BG_PANEL); hdr.pack(fill="x",padx=20,pady=(14,4))
+        tk.Label(hdr,text="DAILY PERFORMANCE SUMMARY",font=FONT_HEAD,bg=BG_PANEL,fg=TEXT_PRI).pack(side="left")
+        SBtn(hdr,"✔ Submit Summary",lambda:self._submit_section("summary"),s="grn").pack(side="right")
+        tk.Frame(inner,bg=ACCENT_PRI,height=2).pack(fill="x",padx=20,pady=(0,10))
+
+        # Mood
+        mc=section_card(inner,"TRADING MOOD TODAY",ACCENT_TEA)
+        self.mood_var=tk.StringVar(value="Good")
+        mr=tk.Frame(mc,bg=BG_CARD); mr.pack(anchor="w",pady=4)
+        for lbl,val in [("😤 Frustrated","Frustrated"),("😐 Neutral","Neutral"),("😊 Good","Good"),("🔥 Great","Great"),("🎯 Perfect","Perfect")]:
+            tk.Radiobutton(mr,text=lbl,variable=self.mood_var,value=val,bg=BG_CARD,fg=TEXT_PRI,
+                           selectcolor=BG_INPUT,activebackground=BG_CARD,font=FONT_BODY,cursor="hand2").pack(side="left",padx=8)
+
+        # Adherence
+        ac=section_card(inner,"PLAN ADHERENCE",ACCENT_LIT)
+        self.adh_var=tk.IntVar(value=80)
+        tk.Scale(ac,from_=0,to=100,orient="horizontal",variable=self.adh_var,
+                 bg=BG_CARD,fg=ACCENT_LIT,troughcolor=BG_INPUT,activebackground=ACCENT_PRI,
+                 highlightthickness=0,bd=0,font=FONT_TINY,label="% Followed Your Trading Plan",length=500).pack(anchor="w",pady=4)
+
+        for lbl,attr,col in [("LESSONS LEARNED TODAY","lessons_editor",ACCENT_TEA),
+                              ("RULES BROKEN / MISTAKES","mistakes_editor",ACCENT_RED),
+                              ("WHAT TO IMPROVE TOMORROW","improve_editor",ACCENT_GRN)]:
+            sc=section_card(inner,lbl,col)
+            ed=RTE(sc,height=6); ed.pack(fill="x"); setattr(self,attr,ed)
+
+    # ══════════════════════════════════════════════════════
+    # TAB 6 — EMOTIONS
+    # ══════════════════════════════════════════════════════
+    def _tab_emotions(self):
+        frame=tk.Frame(self.nb,bg=BG_PANEL); self.nb.add(frame,text="  🧠  Emotions  ")
+        inner=scrollable(frame,BG_PANEL)
+        hdr=tk.Frame(inner,bg=BG_PANEL); hdr.pack(fill="x",padx=20,pady=(14,4))
+        tk.Label(hdr,text="EMOTIONS & TRADING PSYCHOLOGY",font=FONT_HEAD,bg=BG_PANEL,fg=TEXT_PRI).pack(side="left")
+        SBtn(hdr,"✔ Submit Emotions",lambda:self._submit_section("emotions"),s="grn").pack(side="right")
+        tk.Label(inner,text="Track how your emotional state affected trading discipline and decision-making today.",
+                 font=FONT_SMALL,bg=BG_PANEL,fg=TEXT_DIM).pack(anchor="w",padx=20,pady=(0,4))
+        tk.Frame(inner,bg=ACCENT_GLO,height=2).pack(fill="x",padx=20,pady=(0,10))
+
+        # Pre-market state
+        pmc=section_card(inner,"PRE-MARKET MINDSET",ACCENT_GLO)
+        self.pre_mood=tk.StringVar(value="Calm")
+        pmr=tk.Frame(pmc,bg=BG_CARD); pmr.pack(anchor="w",pady=4)
+        for lbl,val in [("😴 Tired","Tired"),("😰 Anxious","Anxious"),("😌 Calm","Calm"),
+                         ("💪 Confident","Confident"),("⚡ Excited","Excited"),("😤 Angry","Angry")]:
+            tk.Radiobutton(pmr,text=lbl,variable=self.pre_mood,value=val,bg=BG_CARD,fg=TEXT_PRI,
+                           selectcolor=BG_INPUT,activebackground=BG_CARD,font=FONT_SMALL,cursor="hand2").pack(side="left",padx=6)
+
+        # Emotional control slider
+        ec=section_card(inner,"EMOTIONAL DISCIPLINE",ACCENT_GLO)
+        self.emo_ctrl=tk.IntVar(value=70)
+        tk.Scale(ec,from_=0,to=100,orient="horizontal",variable=self.emo_ctrl,
+                 bg=BG_CARD,fg=ACCENT_LIT,troughcolor=BG_INPUT,activebackground=ACCENT_GLO,
+                 highlightthickness=0,bd=0,font=FONT_TINY,
+                 label="0 = Fully Reactive   |   100 = Fully Disciplined",length=500).pack(anchor="w",pady=4)
+
+        # Protocol checklist
+        pc=section_card(inner,"PROTOCOL ADHERENCE CHECKLIST",ACCENT_GLO)
+        self.proto_checks={}
+        rules=["Waited for confirmation before entering","Respected stop loss — did NOT move it",
+               "Did not revenge trade after a loss","Traded only during planned session hours",
+               "Respected daily max loss limit","Followed entry criteria exactly",
+               "Took profit at pre-planned target","No FOMO trades",
+               "Properly sized each position","Reviewed market bias before trading"]
+        grid=tk.Frame(pc,bg=BG_CARD); grid.pack(anchor="w",pady=4)
+        for i,rule in enumerate(rules):
+            v=tk.BooleanVar(); self.proto_checks[rule]=v
+            tk.Checkbutton(grid,text=rule,variable=v,bg=BG_CARD,fg=TEXT_PRI,selectcolor=BG_INPUT,
+                           activebackground=BG_CARD,activeforeground=ACCENT_PRI,font=FONT_SMALL,
+                           cursor="hand2").grid(row=i//2,column=i%2,sticky="w",padx=12,pady=3)
+
+        # Triggers
+        tc=section_card(inner,"EMOTIONAL TRIGGERS TODAY",ACCENT_GLO)
+        self.triggers={}
+        for i,trig in enumerate(["FOMO","Revenge Trading","Overtrading","Hesitation",
+                                   "Greed (held too long)","Fear (exited too early)","Boredom trades","None"]):
+            v=tk.BooleanVar(); self.triggers[trig]=v
+            tk.Checkbutton(tc,text=trig,variable=v,bg=BG_CARD,fg=TEXT_PRI,selectcolor=BG_INPUT,
+                           activebackground=BG_CARD,activeforeground=ACCENT_GLO,font=FONT_SMALL,
+                           cursor="hand2").grid(row=i//4,column=i%4,sticky="w",padx=10,pady=3) if isinstance(tc,tk.Frame) else None
+        trg=tk.Frame(tc,bg=BG_CARD)
+        trg.pack(anchor="w",pady=4)
+        self.triggers={}
+        for i,trig in enumerate(["FOMO","Revenge Trading","Overtrading","Hesitation",
+                                   "Greed (held too long)","Fear (exited early)","Boredom trades","None"]):
+            v=tk.BooleanVar(); self.triggers[trig]=v
+            tk.Checkbutton(trg,text=trig,variable=v,bg=BG_CARD,fg=TEXT_PRI,selectcolor=BG_INPUT,
+                           activebackground=BG_CARD,activeforeground=ACCENT_GLO,font=FONT_SMALL,
+                           cursor="hand2").grid(row=i//4,column=i%4,sticky="w",padx=10,pady=3)
+
+        for lbl,attr,col in [("HOW EMOTIONS AFFECTED MY TRADES","emo_notes",ACCENT_GLO),
+                              ("WHAT A DISCIPLINED TRADER WOULD HAVE DONE","discipline_notes",ACCENT_PRI),
+                              ("AFFIRMATIONS / INTENTIONS FOR TOMORROW","affirmations",ACCENT_LIT)]:
+            sc=section_card(inner,lbl,col); ed=RTE(sc,height=5); ed.pack(fill="x"); setattr(self,attr,ed)
+
+        tk.Frame(inner,bg=BG_PANEL,height=20).pack()
+
+    # ══════════════════════════════════════════════════════
+    # TAB 7 — PRE-TRADE CHECKLIST  (manually checked)
+    # ══════════════════════════════════════════════════════
+    def _tab_pretrade(self):
+        frame=tk.Frame(self.nb,bg=BG_PANEL); self.nb.add(frame,text="  🎯  Pre-Trade  ")
+        inner=scrollable(frame,BG_PANEL)
+
+        hdr=tk.Frame(inner,bg=BG_PANEL); hdr.pack(fill="x",padx=20,pady=(14,4))
+        tk.Label(hdr,text="PRE-TRADE ANALYSIS CHECKLIST",font=FONT_HEAD,bg=BG_PANEL,fg=TEXT_PRI).pack(side="left")
+        SBtn(hdr,"✔ Submit & Log Trade Setup",self._submit_pretrade,s="gold").pack(side="right",padx=4)
+        SBtn(hdr,"🗑 Clear Form",self._clear_pretrade,s="ghost").pack(side="right",padx=4)
+
+        tk.Label(inner,
+                 text="Complete this checklist BEFORE taking any trade. The system will log your analysis.\n"
+                      "Manually check each box after you've verified it. Only submit when all critical items are confirmed.",
+                 font=FONT_SMALL,bg=BG_PANEL,fg=TEXT_DIM,justify="left").pack(anchor="w",padx=20,pady=(0,4))
+        tk.Frame(inner,bg=ACCENT_GLD,height=2).pack(fill="x",padx=20,pady=(0,12))
+
+        self.pt_vars = {}   # all checkboxes
+        self.pt_text = {}   # all text entries
+
+        # ── SECTION A: Trade Identification ──────────────────
+        a=section_card(inner,"A  |  TRADE IDENTIFICATION",ACCENT_GLD)
+        self._pt_entry(a,"symbol","Instrument / Symbol","e.g. NQ, ES, QQQ")
+        self._pt_entry(a,"time","Planned Entry Time (NY)","HH:MM")
+        self._pt_entry(a,"direction","Direction","LONG or SHORT")
+        self._pt_entry(a,"entry_price","Entry Price / Level","e.g. 21450.00")
+        self._pt_entry(a,"stop_loss","Stop Loss Price","e.g. 21420.00")
+        self._pt_entry(a,"target","Take Profit Target","e.g. 21520.00")
+        self._pt_entry(a,"rr_ratio","Risk : Reward Ratio","e.g. 1:3")
+        self._pt_entry(a,"position_size","Position Size / Contracts","e.g. 2")
+        self._pt_entry(a,"max_risk_dollar","Max $ Risk on This Trade","e.g. $150")
+
+        # ── SECTION B: Trade Type Classification ─────────────
+        b=section_card(inner,"B  |  TRADE TYPE",ACCENT_PRI)
+        tk.Label(b,text="What type of trade is this? (Select all that apply)",font=FONT_SMALL,bg=BG_CARD,fg=TEXT_SEC).pack(anchor="w",pady=(0,6))
+        trade_types=[
+            ("Purge & Revert (Liquidity sweep + reversal)",       "tt_purge"),
+            ("Continuation (Trend pullback entry)",                "tt_cont"),
+            ("Breakout + Retest (Structure break + retest)",       "tt_brkout"),
+            ("VWAP Reversion (Mean reversion to VWAP)",           "tt_vwap"),
+            ("Opening Range Breakout (ORB)",                       "tt_orb"),
+            ("Gap Fill (Price filling overnight gap)",             "tt_gap"),
+            ("News Catalyst / Macro Event play",                   "tt_news"),
+            ("Kill Zone Setup (London/NY Open ICT)",               "tt_kz"),
+            ("Fair Value Gap (FVG) Mitigation",                    "tt_fvg"),
+            ("Order Block (OB) Reaction",                          "tt_ob"),
+        ]
+        tgrid=tk.Frame(b,bg=BG_CARD); tgrid.pack(anchor="w")
+        for i,(lbl,key) in enumerate(trade_types):
+            v=tk.BooleanVar(); self.pt_vars[key]=v
+            tk.Checkbutton(tgrid,text=lbl,variable=v,bg=BG_CARD,fg=TEXT_PRI,selectcolor=BG_INPUT,
+                           activebackground=BG_CARD,activeforeground=ACCENT_PRI,font=FONT_SMALL,
+                           cursor="hand2").grid(row=i//2,column=i%2,sticky="w",padx=10,pady=3)
+
+        # ── SECTION C: Entry Pattern Confirmation ────────────
+        c=section_card(inner,"C  |  ENTRY PATTERN CONFIRMATION",ACCENT_TEA)
+        tk.Label(c,text="Why are you taking this trade? Confirm your entry signal.",font=FONT_SMALL,bg=BG_CARD,fg=TEXT_SEC).pack(anchor="w",pady=(0,6))
+        entry_patterns=[
+            ("Displacement candle (strong impulse move)",         "ep_disp"),
+            ("Breaker Block confirmation",                         "ep_bb"),
+            ("Fair Value Gap (FVG) respected",                    "ep_fvg"),
+            ("Order Block (OB) tap + rejection",                   "ep_ob"),
+            ("Liquidity sweep (Stop hunt) confirmed",              "ep_liq"),
+            ("Market Structure Shift (MSS / BOS)",                "ep_mss"),
+            ("CHoCH (Change of Character) confirmed",             "ep_choch"),
+            ("Fibonacci confluence (0.5 / 0.618 retracement)",    "ep_fib"),
+            ("EMA stack alignment (8/21/50)",                     "ep_ema"),
+            ("VWAP reclaim or rejection",                          "ep_vwap_rec"),
+            ("Previous day High/Low respected",                   "ep_pdhl"),
+            ("Session open manipulation completed",               "ep_session"),
+        ]
+        pgrid=tk.Frame(c,bg=BG_CARD); pgrid.pack(anchor="w")
+        for i,(lbl,key) in enumerate(entry_patterns):
+            v=tk.BooleanVar(); self.pt_vars[key]=v
+            tk.Checkbutton(pgrid,text=lbl,variable=v,bg=BG_CARD,fg=TEXT_PRI,selectcolor=BG_INPUT,
+                           activebackground=BG_CARD,activeforeground=ACCENT_TEA,font=FONT_SMALL,
+                           cursor="hand2").grid(row=i//2,column=i%2,sticky="w",padx=10,pady=3)
+        tk.Label(c,text="Describe the specific entry trigger:",font=FONT_TINY,bg=BG_CARD,fg=TEXT_DIM).pack(anchor="w",pady=(8,2))
+        self.pt_text["entry_trigger"]=tk.StringVar()
+        tk.Entry(c,textvariable=self.pt_text["entry_trigger"],bg=BG_INPUT,fg=TEXT_PRI,font=FONT_SMALL,
+                 relief="flat",bd=6,insertbackground=ACCENT_PRI,highlightthickness=1,
+                 highlightbackground=BORDER).pack(fill="x",pady=(0,4))
+
+        # ── SECTION D: PD Arrays (Price Delivery Arrays) ─────
+        d=section_card(inner,"D  |  PD ARRAY ANALYSIS  (Premium / Discount Levels)",ACCENT_GLD)
+        tk.Label(d,text="Is this a safe trade location? Verify your PD arrays before entry.",font=FONT_SMALL,bg=BG_CARD,fg=TEXT_SEC).pack(anchor="w",pady=(0,6))
+        pd_checks=[
+            ("Price is in DISCOUNT (below 50% of range) — for longs",   "pd_discount"),
+            ("Price is in PREMIUM (above 50% of range) — for shorts",   "pd_premium"),
+            ("HTF (Daily/4H) PD Array respected",                        "pd_htf"),
+            ("LTF (1H/15M) PD Array respected",                          "pd_ltf"),
+            ("Not trading into a strong opposing order block",            "pd_no_ob_oppose"),
+            ("Not entering inside a fair value gap against direction",    "pd_no_fvg_oppose"),
+            ("Weekly / Daily Open respected",                             "pd_weekly_open"),
+            ("Previous weekly high/low level confirmed",                  "pd_weekly_hl"),
+            ("Institutional order flow aligned (smart money footprint)",  "pd_inst"),
+            ("No major opposing liquidity pool directly above/below",     "pd_no_liq_oppose"),
+        ]
+        pdgrid=tk.Frame(d,bg=BG_CARD); pdgrid.pack(anchor="w")
+        for i,(lbl,key) in enumerate(pd_checks):
+            v=tk.BooleanVar(); self.pt_vars[key]=v
+            tk.Checkbutton(pdgrid,text=lbl,variable=v,bg=BG_CARD,fg=TEXT_PRI,selectcolor=BG_INPUT,
+                           activebackground=BG_CARD,activeforeground=ACCENT_GLD,font=FONT_SMALL,
+                           cursor="hand2").grid(row=i//2,column=i%2,sticky="w",padx=10,pady=3)
+        for lbl,key,ph in [("Nearest Resistance Level:","pd_resistance","price or description"),
+                            ("Nearest Support Level:","pd_support","price or description"),
+                            ("HTF Bias (Daily / Weekly):","pd_htf_bias","Bullish / Bearish / Neutral")]:
+            rf=tk.Frame(d,bg=BG_CARD); rf.pack(fill="x",pady=3)
+            tk.Label(rf,text=lbl,font=FONT_TINY,bg=BG_CARD,fg=TEXT_DIM,width=28,anchor="w").pack(side="left")
+            v=tk.StringVar(); self.pt_text[key]=v
+            tk.Entry(rf,textvariable=v,bg=BG_INPUT,fg=TEXT_PRI,font=FONT_SMALL,width=30,
+                     relief="flat",bd=5,insertbackground=ACCENT_PRI,highlightthickness=1,
+                     highlightbackground=BORDER).pack(side="left",padx=6)
+
+        # ── SECTION E: Session & Market Context ──────────────
+        e_card=section_card(inner,"E  |  SESSION & MARKET CONTEXT",ACCENT_ORG)
+        session_checks=[
+            ("London Kill Zone (02:00–05:00 NY)",                 "sess_london"),
+            ("New York AM Kill Zone (08:30–11:00 NY)",            "sess_ny_am"),
+            ("New York Lunch (avoid — 11:30–13:00 NY)",           "sess_lunch"),
+            ("New York PM Kill Zone (13:30–16:00 NY)",            "sess_ny_pm"),
+            ("No major news event in the next 30 minutes",        "sess_no_news"),
+            ("Daily candle direction aligns with trade",           "sess_daily_align"),
+            ("Weekly candle direction aligns with trade",          "sess_weekly_align"),
+            ("VIX / volatility conditions acceptable",             "sess_vix"),
+        ]
+        sgrid=tk.Frame(e_card,bg=BG_CARD); sgrid.pack(anchor="w",pady=4)
+        for i,(lbl,key) in enumerate(session_checks):
+            v=tk.BooleanVar(); self.pt_vars[key]=v
+            tk.Checkbutton(sgrid,text=lbl,variable=v,bg=BG_CARD,fg=TEXT_PRI,selectcolor=BG_INPUT,
+                           activebackground=BG_CARD,activeforeground=ACCENT_ORG,font=FONT_SMALL,
+                           cursor="hand2").grid(row=i//2,column=i%2,sticky="w",padx=10,pady=3)
+
+        # ── SECTION F: Confluence Score ───────────────────────
+        f_card=section_card(inner,"F  |  CONFLUENCE SCORE & FINAL GATE",ACCENT_RED)
+        tk.Label(f_card,text="CRITICAL — Must confirm before entry:",font=("Georgia",10,"bold"),bg=BG_CARD,fg=ACCENT_RED).pack(anchor="w",pady=(0,6))
+        critical_checks=[
+            ("Risk is within my daily max loss limit",            "crit_risk"),
+            ("Stop loss is at a logical, structural level",       "crit_sl"),
+            ("There is at least 1:2 R:R available to target",     "crit_rr"),
+            ("I am NOT entering out of FOMO or emotion",          "crit_no_fomo"),
+            ("This trade aligns with my daily market bias",       "crit_bias"),
+            ("I have a full trade plan (entry/SL/target) defined","crit_plan"),
+            ("I can afford to lose this trade and stay disciplined","crit_afford"),
+        ]
+        cgrid=tk.Frame(f_card,bg=BG_CARD); cgrid.pack(anchor="w",pady=4)
+        self.crit_vars={}
+        for i,(lbl,key) in enumerate(critical_checks):
+            v=tk.BooleanVar(); self.pt_vars[key]=v; self.crit_vars[key]=v
+            cb=tk.Checkbutton(cgrid,text=lbl,variable=v,bg=BG_CARD,fg=TEXT_PRI,selectcolor=BG_INPUT,
+                              activebackground=BG_CARD,activeforeground=ACCENT_RED,font=("Consolas",10,"bold"),
+                              cursor="hand2")
+            cb.grid(row=i,column=0,sticky="w",padx=10,pady=3)
+
+        # Overall notes
+        tk.Label(f_card,text="Additional trade notes / thesis:",font=FONT_TINY,bg=BG_CARD,fg=TEXT_DIM).pack(anchor="w",pady=(8,2))
+        self.pt_text["thesis"]=tk.StringVar()
+        tk.Entry(f_card,textvariable=self.pt_text["thesis"],bg=BG_INPUT,fg=TEXT_PRI,font=FONT_SMALL,
+                 relief="flat",bd=6,insertbackground=ACCENT_PRI,highlightthickness=1,
+                 highlightbackground=BORDER).pack(fill="x",pady=(0,6))
+
+        # Bottom submit bar
+        sbar=tk.Frame(inner,bg=BG_PANEL); sbar.pack(fill="x",padx=20,pady=(8,20))
+        tk.Label(sbar,text="⚠  All CRITICAL items (Section F) must be checked before submitting.",
+                 font=("Georgia",9,"bold"),bg=BG_PANEL,fg=ACCENT_RED).pack(side="left")
+        SBtn(sbar,"🎯  SUBMIT TRADE SETUP",self._submit_pretrade,s="gold").pack(side="right",padx=4)
+
+        # Log display
+        log_card=section_card(inner,"FILED PRE-TRADE SETUPS (TODAY)",ACCENT_LIT)
+        self.pt_log_frame=log_card
+        self._refresh_pt_log()
+
+    def _pt_entry(self,parent,key,label,placeholder=""):
+        row=tk.Frame(parent,bg=BG_CARD); row.pack(fill="x",pady=3)
+        tk.Label(row,text=label,font=FONT_TINY,bg=BG_CARD,fg=TEXT_SEC,width=28,anchor="w").pack(side="left")
+        v=tk.StringVar(); self.pt_text[key]=v
+        ent=tk.Entry(row,textvariable=v,bg=BG_INPUT,fg=TEXT_PRI,font=FONT_SMALL,width=22,
+                     relief="flat",bd=5,insertbackground=ACCENT_PRI,highlightthickness=1,highlightbackground=BORDER)
+        ent.pack(side="left",padx=6)
+        if placeholder: tk.Label(row,text=placeholder,font=FONT_TINY,bg=BG_CARD,fg=TEXT_DIM).pack(side="left")
+
+    def _submit_pretrade(self):
+        # Validate all critical checks
+        failed=[k for k,v in self.crit_vars.items() if not v.get()]
+        if failed:
+            messagebox.showwarning("Cannot Submit",
+                f"You must check ALL {len(self.crit_vars)} Critical items in Section F before submitting.\n\n"
+                f"{len(failed)} item(s) still unchecked.")
+            return
+        # Build record
+        record={
+            "timestamp": now_str(),
+            "text_fields": {k:v.get() for k,v in self.pt_text.items()},
+            "checks": {k:v.get() for k,v in self.pt_vars.items()},
+            "checked_count": sum(1 for v in self.pt_vars.values() if v.get()),
+            "total_checks": len(self.pt_vars),
+        }
+        entry=self.current_entry
+        if "pretrades" not in entry: entry["pretrades"]=[]
+        entry["pretrades"].append(record)
+        self._auto_check("pretrade_done",True)
+        self._mark_unsaved()
+        self._refresh_pt_log()
+        messagebox.showinfo("Trade Setup Filed",
+            f"✓ Pre-trade analysis logged at {record['timestamp']}\n"
+            f"Confluence: {record['checked_count']}/{record['total_checks']} items checked.\n\n"
+            "Remember: The checklist is a guide, not a guarantee. Trade safely.")
+
+    def _clear_pretrade(self):
+        if messagebox.askyesno("Clear","Clear all pre-trade form fields?"):
+            for v in self.pt_vars.values(): v.set(False)
+            for v in self.pt_text.values(): v.set("")
+
+    def _refresh_pt_log(self):
+        for w in self.pt_log_frame.winfo_children(): w.destroy()
+        trades=self.current_entry.get("pretrades",[])
+        if not trades:
+            tk.Label(self.pt_log_frame,text="No pre-trade setups filed yet today.",
+                     font=FONT_SMALL,bg=BG_CARD,fg=TEXT_DIM).pack(pady=10); return
+        for i,rec in enumerate(trades,1):
+            tf=rec.get("text_fields",{})
+            cnt=rec.get("checked_count",0); tot=rec.get("total_checks",1)
+            pct=int(cnt/tot*100)
+            col=ACCENT_GRN if pct>=80 else ACCENT_GLD if pct>=60 else ACCENT_ORG
+            row=tk.Frame(self.pt_log_frame,bg=BG_INPUT,highlightthickness=1,highlightbackground=BORDER)
+            row.pack(fill="x",pady=3)
+            tk.Label(row,text=f"#{i}  {rec.get('timestamp','')}",font=("Georgia",9,"bold"),
+                     bg=BG_INPUT,fg=TEXT_SEC).pack(side="left",padx=10,pady=6)
+            tk.Label(row,text=f"{tf.get('symbol','')} {tf.get('direction','')} @ {tf.get('entry_price','')}",
+                     font=("Consolas",10,"bold"),bg=BG_INPUT,fg=TEXT_PRI).pack(side="left",padx=10)
+            tk.Label(row,text=f"SL: {tf.get('stop_loss','')}  TP: {tf.get('target','')}  RR: {tf.get('rr_ratio','')}",
+                     font=FONT_SMALL,bg=BG_INPUT,fg=TEXT_DIM).pack(side="left",padx=10)
+            tk.Label(row,text=f"Confluence: {pct}%",font=("Georgia",9,"bold"),bg=BG_INPUT,fg=col).pack(side="right",padx=10)
+
+    # ══════════════════════════════════════════════════════
+    # SUBMIT SECTION HANDLERS (auto-check logic)
+    # ══════════════════════════════════════════════════════
+    def _submit_section(self,section):
+        """Called when user hits Submit on a section. Validates & auto-checks."""
+        cl=self.current_entry.setdefault("checklist",{k:False for k,_,_ in DAILY_CHECKLIST})
+
+        if section=="notes":
+            content=self.notes_editor.get().strip()
+            if len(content)<20:
+                messagebox.showwarning("Too Short","Please write at least a few sentences in your journal notes before submitting."); return
+            cl["notes_submitted"]=True
+            messagebox.showinfo("✓ Submitted","Journal notes accepted!")
+
+        elif section=="trades":
+            trades=[r.get_data() for r in self.trade_rows]
+            if not trades:
+                messagebox.showwarning("No Trades","Add at least one trade to the log before submitting."); return
+            cl["trades_submitted"]=True
+            messagebox.showinfo("✓ Submitted",f"{len(trades)} trade(s) logged and accepted!")
+
+        elif section=="summary":
+            lessons=self.lessons_editor.get().strip()
+            mistakes=self.mistakes_editor.get().strip()
+            improve=self.improve_editor.get().strip()
+            missing=[]
+            if len(lessons)<20: missing.append("Lessons Learned (write more)")
+            if len(mistakes)<20: missing.append("Rules Broken / Mistakes (write more)")
+            if len(improve)<20:  missing.append("What to Improve Tomorrow (write more)")
+            if missing:
+                messagebox.showwarning("Incomplete Summary",
+                    "Please complete all three sections before submitting:\n\n• "+"\n• ".join(missing)); return
+            cl["summary_submitted"]=True
+            cl["lessons_written"]=True
+            cl["mistakes_written"]=True
+            cl["improve_written"]=True
+            messagebox.showinfo("✓ Submitted","Daily summary accepted!")
+
+        elif section=="emotions":
+            emo_content=self.emo_notes.get().strip()
+            if len(emo_content)<15:
+                messagebox.showwarning("Incomplete","Please fill in the emotions section (at least describe how emotions affected your trades)."); return
+            cl["emotions_submitted"]=True
+            messagebox.showinfo("✓ Submitted","Emotions section accepted!")
+
+        elif section=="screenshots":
+            imgs=self.current_entry.get("images",[])
+            if not imgs:
+                messagebox.showwarning("No Screenshots","Please add at least one chart screenshot before submitting."); return
+            cl["screenshots_added"]=True
+            messagebox.showinfo("✓ Submitted","Screenshots confirmed!")
+
+        self.current_entry["checklist"]=cl
+        self._mark_unsaved()
+        self._save()
+        self._render_daily_dash()
+
+    def _auto_check(self,key,value=True):
+        cl=self.current_entry.setdefault("checklist",{k:False for k,_,_ in DAILY_CHECKLIST})
+        cl[key]=value
+        self.current_entry["checklist"]=cl
+
+    # ══════════════════════════════════════════════════════
+    # ENTRY MANAGEMENT
+    # ══════════════════════════════════════════════════════
+    def _refresh_list(self):
+        self.elist.delete(0,tk.END)
+        entries=list_entries()
+        for e in entries: self.elist.insert(tk.END,f"  {e}")
+        if self.current_date in entries:
+            idx=entries.index(self.current_date)
+            self.elist.selection_set(idx); self.elist.see(idx)
+
+    def _select_entry(self,event):
+        sel=self.elist.curselection()
+        if not sel: return
+        d=self.elist.get(sel[0]).strip()
+        if d==self.current_date: return
+        if self._unsaved:
+            if not messagebox.askyesno("Unsaved","You have unsaved changes. Switch anyway?"): return
+        self._autosave()
+        self.current_date=d
+        self.current_entry=load_entry(d)
+        self._load_ui()
+
+    def _load_ui(self):
+        e=self.current_entry
+        self.date_var.set(e.get("date",today_str()))
+        self.title_var.set(e.get("title",""))
+        self.bias_var.set(e.get("market_bias","Neutral"))
+        self.notes_editor.set(e.get("notes",""))
+        for row in self.trade_rows: row.destroy()
+        self.trade_rows.clear()
+        for t in e.get("trades",[]): self._add_trade(t)
+        self.img_panel.images=e.get("images",[]); self.img_panel._render()
+        s=e.get("summary",{})
+        if hasattr(self,"mood_var"):      self.mood_var.set(s.get("mood","Good"))
+        if hasattr(self,"adh_var"):       self.adh_var.set(s.get("adherence",80))
+        if hasattr(self,"lessons_editor"):self.lessons_editor.set(s.get("lessons",""))
+        if hasattr(self,"mistakes_editor"):self.mistakes_editor.set(s.get("mistakes",""))
+        if hasattr(self,"improve_editor"):self.improve_editor.set(s.get("improve",""))
+        em=e.get("emotions",{})
+        if hasattr(self,"pre_mood"):       self.pre_mood.set(em.get("pre_mood","Calm"))
+        if hasattr(self,"emo_ctrl"):       self.emo_ctrl.set(em.get("control",70))
+        if hasattr(self,"emo_notes"):      self.emo_notes.set(em.get("notes",""))
+        if hasattr(self,"discipline_notes"):self.discipline_notes.set(em.get("discipline",""))
+        if hasattr(self,"affirmations"):   self.affirmations.set(em.get("affirmations",""))
+        if hasattr(self,"proto_checks"):
+            for rule,v in self.proto_checks.items(): v.set(em.get("protocol_checks",{}).get(rule,False))
+        if hasattr(self,"triggers"):
+            for t,v in self.triggers.items(): v.set(em.get("triggers",{}).get(t,False))
+        if hasattr(self,"pt_log_frame"): self._refresh_pt_log()
+        self._render_daily_dash()
+        self._unsaved=False; self._save_status(True)
+
+    def _collect(self):
+        s={}
+        if hasattr(self,"mood_var"):       s["mood"]=self.mood_var.get()
+        if hasattr(self,"adh_var"):        s["adherence"]=self.adh_var.get()
+        if hasattr(self,"lessons_editor"): s["lessons"]=self.lessons_editor.get()
+        if hasattr(self,"mistakes_editor"):s["mistakes"]=self.mistakes_editor.get()
+        if hasattr(self,"improve_editor"): s["improve"]=self.improve_editor.get()
+        em={}
+        if hasattr(self,"pre_mood"):        em["pre_mood"]=self.pre_mood.get()
+        if hasattr(self,"emo_ctrl"):        em["control"]=self.emo_ctrl.get()
+        if hasattr(self,"emo_notes"):       em["notes"]=self.emo_notes.get()
+        if hasattr(self,"discipline_notes"):em["discipline"]=self.discipline_notes.get()
+        if hasattr(self,"affirmations"):    em["affirmations"]=self.affirmations.get()
+        if hasattr(self,"proto_checks"):    em["protocol_checks"]={r:v.get() for r,v in self.proto_checks.items()}
+        if hasattr(self,"triggers"):        em["triggers"]={t:v.get() for t,v in self.triggers.items()}
+        return {
+            "date":self.date_var.get(),"title":self.title_var.get(),
+            "market_bias":self.bias_var.get(),"notes":self.notes_editor.get(),
+            "trades":[r.get_data() for r in self.trade_rows],
+            "images":self.current_entry.get("images",[]),
+            "summary":s,"emotions":em,
+            "checklist":self.current_entry.get("checklist",{}),
+            "pretrades":self.current_entry.get("pretrades",[]),
+            "created":self.current_entry.get("created",now_str()),
+            "modified":now_str(),
+        }
+
+    def _save(self):
+        data=self._collect(); self.current_entry=data; save_entry(data)
+        self._refresh_list(); self._unsaved=False
+        self.save_lbl.config(text="✓ Saved!",fg=ACCENT_GRN)
+        self.after(2500,lambda:self._save_status(True))
+
+    def _autosave(self):
+        if self._unsaved: save_entry(self._collect())
+
+    def _new_entry(self):
+        if self._unsaved: self._autosave()
+        self.current_date=today_str(); self.current_entry=load_entry(self.current_date)
+        self._load_ui(); self._refresh_list()
+
+    def _del_entry(self):
+        if not messagebox.askyesno("Delete",f"Permanently delete {self.current_date}?"): return
+        p=entry_path(self.current_date)
+        if p.exists(): p.unlink()
+        self.current_date=today_str(); self.current_entry=load_entry(self.current_date)
+        self._load_ui(); self._refresh_list()
+
+    def _mark_unsaved(self,event=None):
+        if not self._unsaved: self._unsaved=True; self._save_status(False)
+
+    def _save_status(self,ok):
+        self.save_lbl.config(text="● Saved" if ok else "● Unsaved",fg=ACCENT_GRN if ok else ACCENT_RED)
+
+    # ── EXPORT ────────────────────────────────────────────
+    def _export(self):
+        data=self._collect()
+        path=filedialog.asksaveasfilename(defaultextension=".txt",
+            filetypes=[("Text","*.txt"),("All","*.*")],initialfile=f"Journal_{data['date']}.txt")
+        if not path: return
+        lines=["="*60,f"  TRADING JOURNAL — {data['date']}",f"  {data['title']}","="*60,
+               f"\nBias: {data['market_bias']}",f"Modified: {data['modified']}","\n--- NOTES ---",data["notes"],"\n--- TRADES ---"]
+        for i,t in enumerate(data["trades"],1):
+            lines.append(f"  {i}. {t.get('symbol','')} {t.get('direction','')} @ {t.get('time','')} | "
+                         f"Entry:{t.get('entry','')} Exit:{t.get('exit','')} P&L:${t.get('pnl','')} | {t.get('notes','')}")
+        s=data.get("summary",{}); em=data.get("emotions",{})
+        lines+=["\n--- SUMMARY ---",f"Mood:{s.get('mood','')} Adherence:{s.get('adherence','')}%",
+                f"Lessons:{s.get('lessons','')}",f"Mistakes:{s.get('mistakes','')}",
+                "\n--- EMOTIONS ---",f"Pre-market:{em.get('pre_mood','')} Control:{em.get('control','')}%",
+                f"Notes:{em.get('notes','')}","\n--- CHECKLIST ---"]
+        cl=data.get("checklist",{})
+        for key,lbl,_ in DAILY_CHECKLIST:
+            lines.append(f"  {'✓' if cl.get(key) else '○'}  {lbl}")
+        lines.append("\n"+"="*60)
+        with open(path,"w",encoding="utf-8") as f: f.write("\n".join(lines))
+        messagebox.showinfo("Exported",f"Journal exported to:\n{path}")
+
+    # ── GOOGLE DOCS ───────────────────────────────────────
+    def _gdoc(self):
+        if not GOOGLE_AVAILABLE:
+            messagebox.showerror("Not Available","Run: pip install google-auth google-auth-oauthlib google-auth-httplib2 google-api-python-client"); return
+        win=tk.Toplevel(self); win.title("Import Google Doc"); win.geometry("500x180")
+        win.configure(bg=BG_PANEL); win.grab_set()
+        tk.Label(win,text="Paste Google Docs URL:",font=FONT_SUB,bg=BG_PANEL,fg=TEXT_PRI).pack(pady=(20,8))
+        var=tk.StringVar()
+        tk.Entry(win,textvariable=var,width=60,bg=BG_INPUT,fg=TEXT_PRI,font=FONT_SMALL,
+                 relief="flat",bd=8,insertbackground=ACCENT_PRI).pack(padx=24,fill="x")
+        result=[None]
+        def ok(): result[0]=var.get().strip(); win.destroy()
+        bf=tk.Frame(win,bg=BG_PANEL); bf.pack(pady=16)
+        SBtn(bf,"Import",ok,s="pri").pack(side="left",padx=8)
+        SBtn(bf,"Cancel",win.destroy,s="ghost").pack(side="left",padx=8)
+        win.bind("<Return>",lambda e:ok()); self.wait_window(win)
+        url=result[0]
+        if not url: return
+        m=re.search(r"/document/d/([a-zA-Z0-9_-]+)",url)
+        if not m: messagebox.showerror("Invalid URL","Cannot extract Doc ID."); return
+        try:
+            creds=self._gcreds(); svc=build("docs","v1",credentials=creds)
+            doc=svc.documents().get(documentId=m.group(1)).execute()
+            text="".join(pe.get("textRun",{}).get("content","") for el in doc.get("body",{}).get("content",[])
+                         for pe in (el.get("paragraph") or {}).get("elements",[]))
+            if messagebox.askyesno("Import",f"Append {len(text)} chars from Google Doc?"):
+                self.notes_editor.set(self.notes_editor.get()+"\n\n─── Google Docs Import ───\n\n"+text)
+                self._mark_unsaved()
+        except Exception as ex: messagebox.showerror("Error",str(ex))
+
+    def _gcreds(self):
+        creds=None; tp=DATA_DIR/"token.pickle"; cp=Path("credentials.json")
+        if tp.exists():
+            with open(tp,"rb") as f: creds=pickle.load(f)
+        if not creds or not creds.valid:
+            if creds and creds.expired and creds.refresh_token: creds.refresh(Request())
+            else:
+                if not cp.exists(): raise FileNotFoundError("credentials.json not found.")
+                creds=InstalledAppFlow.from_client_secrets_file(str(cp),SCOPES).run_local_server(port=0)
+            with open(tp,"wb") as f: pickle.dump(creds,f)
+        return creds
+
+    def _close(self):
+        if self._unsaved:
+            ans=messagebox.askyesnocancel("Unsaved","Save before closing?")
+            if ans is None: return
+            if ans: self._save()
+        self.destroy()
+
+
+# ╔══════════════════════════════════════════╗
+# ║                  MAIN                    ║
+# ╚══════════════════════════════════════════╝
+
+if __name__ == "__main__":
+    ensure_dirs()
+    LoginWindow().mainloop()
